@@ -80,12 +80,17 @@ class FastFileWriter(BaseFileWriter):
         assert buffer_num_bytes == num_written_bytes
         return buffer_num_bytes
 
-    def save(self, obj, use_zipfile=True):
+    def save(self, obj, use_zipfile=True, source=None):
         """Write ``torch.save(obj, stream)``'s bytes as this writer's whole file.
 
         On the fast path the file is completely written (not yet synced; ``close`` does that) when this returns. When
         it falls back to the stream path (``use_zipfile=False``, a torch without ``skip_data``, or an object the plan
-        cannot lay out), the file is complete only after ``close``, as with ``torch.save(obj, writer)``."""
+        cannot lay out), the file is complete only after ``close``, as with ``torch.save(obj, writer)``.
+
+        ``source`` supplies the bytes of tensor records from somewhere other than memory (see
+        ``FastFileReader.mapped_source``): ``bind(plan)`` is called once, then ``request(pieces)`` for a window one window
+        ahead and ``collect(token)`` for the window being filled, which returns one array (or None, meaning take that
+        piece from memory) per piece. It is ignored on the stream path."""
         if not use_zipfile:
             return super(FastFileWriter, self).save(obj, use_zipfile)
         if self._pinned_tensor.device.type != 'cpu':
@@ -105,7 +110,7 @@ class FastFileWriter(BaseFileWriter):
                 flush=True)
         if plan is None:
             return super(FastFileWriter, self).save(obj, use_zipfile)
-        self._save_plan(plan)
+        self._save_plan(plan, source)
 
     def _window_bytes(self):
         """``(alignment, window)``: the pinned buffer is two windows, one filled while the other is written."""
@@ -117,7 +122,7 @@ class FastFileWriter(BaseFileWriter):
         _, window = self._window_bytes()
         return max(1 << 20, min(PIECE_BYTES, window // max(1, self._num_threads)))
 
-    def _save_plan(self, plan):
+    def _save_plan(self, plan, source=None):
         st = time.time()
         align, half = self._window_bytes()
         if half == 0:
@@ -133,14 +138,25 @@ class FastFileWriter(BaseFileWriter):
         tail_fd = os.open(self._file_path, os.O_WRONLY)  # the O_DIRECT fd cannot write an unaligned tail
         try:
             os.ftruncate(self._aio_fd, plan.n)  # drops what an earlier, longer file left and sizes the file up front
+            if source is not None:
+                source.bind(plan)
+                token = source.request(plan.pieces(*windows[0])) if windows else None
             for i, (lo, hi) in enumerate(windows):
                 slot = i % 2
+                pieces = plan.pieces(lo, hi)
+                fetched = [None] * len(pieces)
+                if source is not None:
+                    following = source.request(plan.pieces(*windows[i + 1])) if i + 1 < len(windows) else None
+                    fetched = source.collect(token)
+                    token = following
                 sources = []
-                for r, a, b in plan.pieces(lo, hi):
-                    mem = memory.get(id(r))
-                    if mem is None:
-                        mem = memory[id(r)] = r.memory()
-                    sources.append(mem[a:b])
+                for (r, a, b), data in zip(pieces, fetched):
+                    if data is None:
+                        mem = memory.get(id(r))
+                        if mem is None:
+                            mem = memory[id(r)] = r.memory()
+                        data = mem[a:b]
+                    sources.append(data)
                 t = time.time()
                 plan.fill(lo, hi, arrays[slot][:hi - lo], sources, pool)  # overlaps the write of the previous window
                 self._incr_stats(AIO_FILL_BUFFER_SEC_KEY, time.time() - t)
