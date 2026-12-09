@@ -65,6 +65,7 @@ class FastFileWriter(BaseFileWriter):
         io_buffer_type = Double_IO_Buffer if config.double_buffer else Single_IO_Buffer
         self._io_buffer = io_buffer_type(config.pinned_tensor, self._dnvme_handle)
         self._pinned_tensor = config.pinned_tensor
+        self._windows = 2 if config.double_buffer else 1
         self._num_threads = num_threads if num_threads is not None else min(8, os.cpu_count() or 1)
         self._num_parallel_writers = config.num_parallel_writers
         self._writer_rank = config.writer_rank
@@ -113,9 +114,10 @@ class FastFileWriter(BaseFileWriter):
         self._save_plan(plan, source)
 
     def _window_bytes(self):
-        """``(alignment, window)``: the pinned buffer is two windows, one filled while the other is written."""
+        """``(alignment, window)``: with ``double_buffer`` the pinned buffer is two windows, one filled while the other
+        is written; without it the whole buffer is one window, filled and then written."""
         align = self._dnvme_handle.get_alignment()
-        return align, self._pinned_tensor.numel() // 2 // align * align
+        return align, self._pinned_tensor.numel() // self._windows // align * align
 
     def _piece_bytes(self):
         """Pieces small enough that the threads share a window out, whatever the buffer size."""
@@ -124,12 +126,12 @@ class FastFileWriter(BaseFileWriter):
 
     def _save_plan(self, plan, source=None):
         st = time.time()
-        align, half = self._window_bytes()
-        if half == 0:
+        align, cap = self._window_bytes()
+        if cap == 0:
             raise ValueError(
                 f'pinned buffer of {self._pinned_tensor.numel()} bytes is too small for alignment {align}')
-        window = min(half, _round_up(plan.n, align))
-        bufs = [self._pinned_tensor.narrow(0, i * half, half) for i in range(2)]
+        window = min(cap, _round_up(plan.n, align))
+        bufs = [self._pinned_tensor.narrow(0, i * cap, cap) for i in range(self._windows)]
         arrays = [b.numpy() for b in bufs]
         windows = [(lo, min(plan.n, lo + window)) for lo in range(0, plan.n, window)]
         memory = {}
@@ -142,7 +144,12 @@ class FastFileWriter(BaseFileWriter):
                 source.bind(plan)
                 token = source.request(plan.pieces(*windows[0])) if windows else None
             for i, (lo, hi) in enumerate(windows):
-                slot = i % 2
+                slot = i % self._windows
+                if pending and self._windows == 1:  # the one window is still being written, and is filled next
+                    t = time.time()
+                    self._wait_for_write()
+                    pending = False
+                    self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
                 pieces = plan.pieces(lo, hi)
                 fetched = [None] * len(pieces)
                 if source is not None:
