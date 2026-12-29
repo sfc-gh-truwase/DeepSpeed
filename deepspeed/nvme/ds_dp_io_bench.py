@@ -1,0 +1,206 @@
+# Copyright (c) DeepSpeed Team.
+# SPDX-License-Identifier: Apache-2.0
+
+# DeepSpeed Team
+"""Saves and loads of replicated state by the ranks of one node, with and without the ``dp_group`` of the fast writers and
+readers:
+
+- save: the first rank writes the whole file (``one``), or every rank writes 1/N of it (``dp``);
+- load: every rank reads the whole file (``all``), or 1/N of it and gets the rest from the others (``dp``), to the
+  accelerator and to the host.
+
+On a node with 8 GPUs, from the root of the repository, with a directory on the local NVMe drives (a RAID-0 of them,
+to use more than one):
+
+    PYTHONPATH=. torchrun --standalone --nproc_per_node=8 deepspeed/nvme/ds_dp_io_bench.py --dir /local_nvme/bench \\
+        --size_gib 32 --verify --json dp_io.json
+
+It needs ``size_gib`` of free memory per GPU twice over (the state and what is loaded), and per rank on the host for the
+loads to it. The drives need room for two files. On the CPU, add ``--device cpu --size_gib 1``.
+
+The time of a run is that of the slowest rank, from a barrier. A save includes the fsync. Every configuration keeps its
+handles and buffers from run to run, and its first run, which allocates them, is not counted. Reads and writes are O_DIRECT,
+so the page cache does not need to be dropped. GiB/s is the size of the file over the time, for loads too, where
+``all`` reads N times that from the drives."""
+
+import argparse
+import functools
+import json
+import os
+import statistics
+import time
+
+import torch
+import torch.distributed as dist
+
+from deepspeed.io import FastSafeReader, FastSafeWriter, FastTorchReader, FastTorchWriter
+
+GIB = 1 << 30
+WRITERS = {"torch": FastTorchWriter, "safe": FastSafeWriter}
+READERS = {"torch": FastTorchReader, "safe": FastSafeReader}
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dir", required=True, help="where to write, on the drives to measure")
+    parser.add_argument("--size_gib", type=float, default=32)
+    parser.add_argument("--runs", type=int, default=3, help="counted runs, after one that is not")
+    parser.add_argument("--formats", nargs="+", choices=list(WRITERS), default=list(WRITERS))
+    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda", help="where the saved state is")
+    parser.add_argument("--dest", nargs="+", choices=["cuda", "cpu"], help="where to load; default: device and cpu")
+    parser.add_argument("--par", type=int, default=4, help="intra-op parallelism of the DeepNVMe handles")
+    parser.add_argument("--window_mib", type=int, default=512, help="pinned memory of each writer and reader")
+    parser.add_argument("--chunk_mib", type=int, default=32, help="what a rank reads between two exchanges")
+    parser.add_argument("--verify", action="store_true", help="compare the files, and what is loaded with the state")
+    parser.add_argument("--json", help="also write the results to this file")
+    args = parser.parse_args()
+    args.dest = args.dest or list(dict.fromkeys([args.device, "cpu"]))
+    if args.device == "cpu" and "cuda" in args.dest:
+        parser.error("--dest cuda needs --device cuda")
+    return args
+
+
+def make_state(nbytes, device):
+    """bfloat16 tensors of the shapes of a decoder layer of width 4096 (small ones among large ones), the same on every
+    rank."""
+    shapes = [(4096, 4096)] * 4 + [(11008, 4096)] * 3 + [(4096, )] * 2
+    state, left, i = {}, int(nbytes), 0
+    while left >= 2:
+        shape = shapes[i % len(shapes)]
+        if 2 * torch.Size(shape).numel() > left:
+            shape = (left // 2, )
+        t = torch.empty(shape, dtype=torch.bfloat16, device=device)
+        t.view(-1).view(torch.uint8).random_(0, 256, generator=torch.Generator(device).manual_seed(i))
+        dist.broadcast(t, 0)
+        state[f"layers.{i // len(shapes)}.{i % len(shapes)}.weight"] = t
+        left -= 2 * t.numel()
+        i += 1
+    return state
+
+
+def timed(call, device):
+    """Seconds of ``call`` on the slowest rank, and its result here."""
+    dist.barrier()
+    start = time.perf_counter()
+    result = call()
+    seconds = torch.tensor([time.perf_counter() - start], dtype=torch.float64, device=device)
+    dist.all_reduce(seconds, dist.ReduceOp.MAX)
+    return seconds.item(), result
+
+
+def same_files(a, b):
+    with open(a, "rb") as f, open(b, "rb") as g:
+        while True:
+            x, y = f.read(64 << 20), g.read(64 << 20)
+            if x != y:
+                return False
+            if not x:
+                return True
+
+
+def check(ok, what, device):
+    """Raises on every rank if ``ok`` is False on any."""
+    flag = torch.tensor([int(ok)], device=device)
+    dist.all_reduce(flag, dist.ReduceOp.MIN)
+    if not flag.item():
+        raise RuntimeError(f"verification failed: {what}")
+
+
+def bytes_of(t):
+    return t.reshape(-1).view(torch.uint8)
+
+
+def main():
+    args = parse_args()
+    cuda = args.device == "cuda"
+    if cuda:
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("nccl" if cuda else "gloo")
+    rank, ranks, group = dist.get_rank(), dist.get_world_size(), dist.group.WORLD
+    device = torch.device("cuda", torch.cuda.current_device()) if cuda else torch.device("cpu")
+    if rank == 0:
+        os.makedirs(args.dir, exist_ok=True)
+    dist.barrier()
+    state = make_state(args.size_gib * GIB, device)
+    handle = dict(par=args.par, window_bytes=args.window_mib << 20)
+    results = []
+
+    def report(kind, face, how, dest, seconds, nbytes):
+        median = statistics.median(seconds[1:])
+        results.append(
+            dict(op=kind,
+                 format=face,
+                 how=how,
+                 dest=dest,
+                 ranks=ranks,
+                 bytes=nbytes,
+                 first_run_s=seconds[0],
+                 runs_s=seconds[1:],
+                 median_s=median,
+                 gib_per_s=nbytes / GIB / median))
+        if rank == 0:
+            print(
+                f"{kind:4} {face:5} {how:3} {dest or '-':4}  median {median:8.3f} s  {nbytes / GIB / median:8.2f} GiB/s"
+                f"  (runs {', '.join(f'{s:.3f}' for s in seconds[1:])}; first {seconds[0]:.3f})",
+                flush=True)
+
+    if rank == 0:
+        print(f"{ranks} ranks, {args.size_gib} GiB in {len(state)} tensors on {args.device}, {args.dir}", flush=True)
+    for face in args.formats:
+        paths = {how: os.path.join(args.dir, f"dp_io_bench.{how}.{face}") for how in ("one", "dp")}
+        try:
+            for how, path in paths.items():
+                writes = how == "dp" or rank == 0
+                writer = WRITERS[face](dp_group=group if how == "dp" else None, **handle)
+                save = functools.partial(writer.save, state, path) if writes else lambda: None
+                seconds = []
+                for _ in range(args.runs + 1):
+                    if rank == 0 and os.path.exists(path):
+                        os.unlink(path)  # not timed: freeing the blocks of the old file takes long
+                    seconds.append(timed(save, device)[0])
+                writer.close()
+                nbytes = os.path.getsize(path)
+                report("save", face, how, None, seconds, nbytes)
+            if args.verify:
+                check(rank != 0 or same_files(*paths.values()), f"{face}: the files differ", device)
+            for dest in args.dest:
+                for how in ("all", "dp"):
+                    reader = READERS[face](dp_group=group if how == "dp" else None,
+                                           dp_chunk_bytes=args.chunk_mib << 20,
+                                           **handle)
+                    target = str(device) if dest == "cuda" else "cpu"
+                    seconds = []
+                    for _ in range(args.runs + 1):
+                        loaded = None  # freed before the next load is timed
+                        second, loaded = timed(functools.partial(reader.load, paths["dp"], target), device)
+                        seconds.append(second)
+                    if args.verify:
+                        ok = loaded.keys() == state.keys() and all(
+                            torch.equal(bytes_of(t.to(device)), bytes_of(state[name])) for name, t in loaded.items())
+                        check(ok, f"{face}: a load to {dest} ({how}) differs from the state", device)
+                    reader.close()
+                    report("load", face, how, dest, seconds, nbytes)
+        finally:
+            if rank == 0:
+                for path in paths.values():
+                    if os.path.exists(path):
+                        os.unlink(path)
+    if rank == 0:
+        for op, base in (("save", "one"), ("load", "all")):
+            for r in results:
+                if r["op"] == op and r["how"] == "dp":
+                    other = next(
+                        b for b in results
+                        if b["op"] == op and b["how"] == base and (b["format"], b["dest"]) == (r["format"], r["dest"]))
+                    print(f"{op} {r['format']:5} {r['dest'] or '-':4}: dp is {other['median_s'] / r['median_s']:.2f}x "
+                          f"as fast as {base}")
+        if args.verify:
+            print("verified: the files are identical, and every load gives the saved state")
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump(dict(args=vars(args), results=results), f, indent=1)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
