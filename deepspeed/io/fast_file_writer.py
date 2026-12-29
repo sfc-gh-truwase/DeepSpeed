@@ -3,9 +3,13 @@
 
 # DeepSpeed Team
 
+import contextlib
+import errno
+import math
 import os
 import torch
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -13,6 +17,7 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.utils import logger
 from .constants import *
 from .base_file_writer import BaseFileWriter
+from .dp_group import DPGroup, require_same, shares
 from .single_io_buffer import Single_IO_Buffer
 from .double_io_buffer import Double_IO_Buffer
 
@@ -31,6 +36,11 @@ def _zip_plan_works():
 
 DIRECT_BLOCK_BYTES = 512  # the unit of the handle's alignment
 MAX_BLOCK_BYTES = 64 << 10  # a larger preferred I/O size (a striped or network filesystem) is not worth the alignment
+
+DP_TMP_SUFFIX = ".dp_tmp"  # the file that the ranks of a dp_group write, until it is complete
+DP_UNIT_BYTES = 1 << 20  # the shares of a planned file start on multiples of this (or of a larger common alignment)
+DP_STRIPE_BYTES = 32 << 20  # the most that a rank writes at once of a stream, whose size is not known
+_DP_CHECKED_WRITE_BYTES = 1 << 20  # stream writes smaller than this are compared across the ranks
 
 
 def _round_up(n, unit):
@@ -99,35 +109,72 @@ class FastFileWriterConfig:
 
 
 class FastFileWriter(BaseFileWriter):
+    """Writes one file with DeepNVMe: as a stream (``write``), or as the file of ``torch.save`` (``save``).
 
-    def __init__(self, file_path, config, num_threads=None):
+    ``dp_group`` is an optional ``torch.distributed`` process group whose ranks all hold the bytes to write, as the ranks
+    of a data parallel group hold the same model state. Every rank then makes a writer for the same ``file_path``, writes
+    or saves the same thing, and calls ``close``; each copies and writes only its share of the bytes, and the result is
+    the one file that a single writer would write (that of the first rank of the group: torch records the device of each
+    tensor). The constructor, ``save`` and ``close`` are collective, and the ranks must share the file system of
+    ``file_path``: be on the same node, or use a shared file system. A group of one is the same as None.
+
+    With a ``dp_group``:
+
+    - A ``save`` cuts the file, whose size it knows, in one contiguous share per rank. A stream is cut in stripes of up to
+      32 MiB assigned round-robin.
+    - The bytes go to ``file_path + ".dp_tmp"``, which the first rank creates, and renames to ``file_path`` in ``close``,
+      once every rank has written and synced its share. ``close`` returns after that on every rank. So an existing file
+      is replaced and not truncated, and ``file_path`` is never a partly written file, even if the job is killed.
+    - An error on one rank raises on every rank (``DPGroupError`` on the others), from the same call for a ``save``. A
+      ``write`` is not collective: after an error in one, the rank must still call ``close``, as the others will, and
+      it raises on all of them. Afterwards the temporary file is gone and ``file_path`` as it was.
+    - The streams must be the same on every rank, which those of ``torch.save(obj, writer)`` are not if ``obj`` has
+      tensors on an accelerator (torch pickles ``cuda:0`` on one rank and ``cuda:1`` on another: use ``save``), nor in the
+      legacy format (it names storages by their address). ``close`` raises if their small writes differ.
+    - What the ranks save is compared, except for the bytes of the tensors: a rank whose tensors have other values goes
+      unnoticed, and its share of the file has its values."""
+
+    def __init__(self, file_path, config, num_threads=None, dp_group=None):
         super(FastFileWriter, self).__init__(file_path)
+        self._path = self._file_path  # what is open
+        self._construction_failed = dp_group is not None  # until it is constructed
+        self._dp = DPGroup.of(dp_group)
+        if self._dp is not None:
+            self._construct_dp(config, num_threads)
+            self._construction_failed = False
+            return
+        self._construction_failed = False
         # The writer owns the whole file: an earlier, longer file must not leave a tail after the new bytes.
         self._aio_fd = os.open(self._file_path, flags=os.O_DIRECT | os.O_CREAT | os.O_TRUNC | os.O_WRONLY)
         try:
-            self._dnvme_handle = config.dnvme_handle
-            self._file_offset = 0
-            io_buffer_type = Double_IO_Buffer if config.double_buffer else Single_IO_Buffer
-            self._io_buffer = io_buffer_type(config.pinned_tensor, self._dnvme_handle)
-            self._pinned_tensor = config.pinned_tensor
-            self._windows = 2 if config.double_buffer else 1
-            # The handle aligns to 512 bytes per thread, the logical block of an O_DIRECT write; a filesystem's blocks
-            # are bigger (4 KiB), and ``save`` aligns the shares of its writes to them.
-            block = min(max(os.fstat(self._aio_fd).st_blksize, DIRECT_BLOCK_BYTES), MAX_BLOCK_BYTES)
-            self._block_multiple = block // DIRECT_BLOCK_BYTES
-            self._num_threads = num_threads if num_threads is not None else _default_num_threads()
-            self._num_parallel_writers = config.num_parallel_writers
-            self._writer_rank = config.writer_rank
-            self._global_rank = config.global_rank
-
-            for k in FASTIO_STAT_KEYS:
-                self._stats[k] = 0
+            self._construct(config, num_threads)
         except BaseException:
             self._construction_failed = True  # a writer that cannot be made must not leak its file
             os.close(self._aio_fd)
             raise
 
+    def _construct(self, config, num_threads):
+        self._dnvme_handle = config.dnvme_handle
+        self._file_offset = 0
+        io_buffer_type = Double_IO_Buffer if config.double_buffer else Single_IO_Buffer
+        self._io_buffer = io_buffer_type(config.pinned_tensor, self._dnvme_handle)
+        self._pinned_tensor = config.pinned_tensor
+        self._windows = 2 if config.double_buffer else 1
+        # The handle aligns to 512 bytes per thread, the logical block of an O_DIRECT write; a filesystem's blocks
+        # are bigger (4 KiB), and ``save`` aligns the shares of its writes to them.
+        block = min(max(os.fstat(self._aio_fd).st_blksize, DIRECT_BLOCK_BYTES), MAX_BLOCK_BYTES)
+        self._block_multiple = block // DIRECT_BLOCK_BYTES
+        self._num_threads = num_threads if num_threads is not None else _default_num_threads()
+        self._num_parallel_writers = config.num_parallel_writers
+        self._writer_rank = config.writer_rank
+        self._global_rank = config.global_rank
+
+        for k in FASTIO_STAT_KEYS:
+            self._stats[k] = 0
+
     def write(self, buffer):
+        if self._dp is not None:
+            return self._write_dp(buffer)
         assert self._file_offset % self._dnvme_handle.get_alignment() == 0
         buffer_num_bytes = len(buffer)
         num_written_bytes = self._write_from_tensor(bytes_to_tensor(buffer))
@@ -150,8 +197,17 @@ class FastFileWriter(BaseFileWriter):
         if self._stats[WRITE_BYTES_KEY] != 0:
             raise RuntimeError(
                 f'FastFileWriter.save needs an empty file; {self._stats[WRITE_BYTES_KEY]} bytes already written')
+        if self._dp is not None:
+            return self._save_dp(obj, use_zipfile, source)
         if not use_zipfile or self._pinned_tensor.device.type != 'cpu':
             return super(FastFileWriter, self).save(obj, use_zipfile)
+        plan = self._make_plan(obj)
+        if plan is None:
+            return super(FastFileWriter, self).save(obj, use_zipfile)
+        self._save_plan(plan, source)
+
+    def _make_plan(self, obj):
+        """The plan of the fast path, or None (and a warning) for the stream path."""
         plan = None
         if _zip_plan_works():
             try:
@@ -162,9 +218,7 @@ class FastFileWriter(BaseFileWriter):
         else:
             logger.warning(f'[FastFileWriter] the zip self-check failed for torch {torch.__version__}; saving through '
                            'the stream path, without the zip fast path')
-        if plan is None:
-            return super(FastFileWriter, self).save(obj, use_zipfile)
-        self._save_plan(plan, source)
+        return plan
 
     def _window_bytes(self):
         """``(alignment, window)``: with ``double_buffer`` the pinned buffer is two windows, one filled while the other
@@ -185,21 +239,34 @@ class FastFileWriter(BaseFileWriter):
 
     def _save_plan(self, plan, source=None):
         st = time.time()
+        if self._dp is None:
+            self._write_windows(plan, source, 0, plan.n)
+        else:
+            self._write_share(plan, source)
+        self._file_offset = plan.n
+        sizes = [r.size for r in plan.records]
+        self._incr_stats(SAVE_STORAGE_KEY, len(sizes))
+        self._incr_stats(SAVE_STORAGE_BYTES_KEY, sum(sizes))
+        self._update_write_stats(plan.n, time.time() - st)
+
+    def _write_windows(self, plan, source, start, stop):
+        """Writes the file bytes ``[start, stop)`` of ``plan``, where ``start`` is a multiple of the alignment."""
         align, cap = self._window_bytes()
         if cap == 0:
             raise ValueError(
                 f'pinned buffer of {self._pinned_tensor.numel()} bytes is too small for alignment {align}')
-        window = min(cap, _round_up(plan.n, align))
+        window = min(cap, _round_up(stop - start, align))
         bufs = [self._pinned_tensor.narrow(0, i * cap, cap) for i in range(self._windows)]
         arrays = [b.numpy() for b in bufs]
-        windows = [(lo, min(plan.n, lo + window)) for lo in range(0, plan.n, window)]
+        windows = [(lo, min(stop, lo + window)) for lo in range(start, stop, window)]
         memory = {}
         pending = False
         token = None
         pool = ThreadPoolExecutor(self._num_threads) if self._num_threads > 1 else None
-        tail_fd = os.open(self._file_path, os.O_WRONLY)  # the O_DIRECT fd cannot write an unaligned tail
+        tail_fd = os.open(self._path, os.O_WRONLY)  # the O_DIRECT fd cannot write an unaligned tail
         try:
-            os.ftruncate(self._aio_fd, plan.n)  # drops what an earlier, longer file left and sizes the file up front
+            if self._dp is None:  # else the first rank has done it for all
+                os.ftruncate(self._aio_fd, plan.n)  # drops what a longer file left and sizes the file up front
             if source is not None:
                 source.bind(plan)
                 token = source.request(plan.pieces(*windows[0])) if windows else None
@@ -271,11 +338,6 @@ class FastFileWriter(BaseFileWriter):
             os.close(tail_fd)
             if pool is not None:
                 pool.shutdown()
-        self._file_offset = plan.n
-        sizes = [r.size for r in plan.records]
-        self._incr_stats(SAVE_STORAGE_KEY, len(sizes))
-        self._incr_stats(SAVE_STORAGE_BYTES_KEY, sum(sizes))
-        self._update_write_stats(plan.n, time.time() - st)
 
     def _pwrite_all(self, fd, data, offset):
         """``os.pwrite`` may write less than asked (full device, quota) without raising."""
@@ -290,8 +352,227 @@ class FastFileWriter(BaseFileWriter):
             raise RuntimeError(f'DeepNVMe write to {self._file_path} did not complete')
 
     def close(self):
-        self._fini()
+        if self._dp is None:
+            self._fini()
+        else:
+            self._close_dp()
         self._incr_stats(CLOSE_COUNT_KEY)
+
+    # -- with a dp_group -------------------------------------------------------------------------------------------------
+
+    def _construct_dp(self, config, num_threads):
+        dp = self._dp
+        self._path = os.path.realpath(self._file_path) + DP_TMP_SUFFIX
+        self._aio_fd = INVALID_FD
+        self._dp_failed = False  # raised on every rank: there is nothing more to do together
+        self._dp_error = None  # an error of this rank that the others do not know of yet
+        self._dp_crc = 0  # of the small writes of a stream
+        self._dp_filled = self._dp_slot = 0  # bytes in the current buffer of a stream, and which one it is
+        self._dp_writing = False  # the other buffer (the only one, without double_buffer) is being written
+        try:
+            with dp.step(f"creating {self._path}") as step:
+                step.value = self._path
+                if dp.rank == 0:
+                    self._aio_fd = os.open(self._path, flags=os.O_DIRECT | os.O_CREAT | os.O_TRUNC | os.O_WRONLY)
+            require_same(step.values, "file_path")
+            with dp.step(f"opening {self._path}") as step:
+                if dp.rank != 0:
+                    self._aio_fd = os.open(self._path, flags=os.O_DIRECT | os.O_WRONLY)
+                self._construct(config, num_threads)
+                align, _ = self._window_bytes()
+                step.value = os.fstat(self._aio_fd).st_ino, align, self._pinned_tensor.numel() // self._windows
+            inodes, self._dp_aligns, buffers = zip(*step.values)
+            require_same(inodes, f"file {self._path}: they do not share its file system")
+            # No two ranks may write to the same page: one of them may write through the page cache.
+            unit = math.lcm(PAGE_BYTES, *self._dp_aligns)
+            self._dp_stripe = min(DP_STRIPE_BYTES, *buffers) // unit * unit
+            self._dp_bufs = [self._pinned_tensor.narrow(0, i * buffers[dp.rank], buffers[dp.rank])
+                             for i in range(self._windows)]  # yapf: disable
+        except BaseException:
+            self._discard_dp()
+            raise
+
+    def _discard_dp(self):
+        """Closes the file, and removes it if it was not renamed. Not collective."""
+        self._dp_failed = True
+        if self._dp_writing:
+            try:
+                self._wait_dp()
+            except Exception:  # noqa: BLE001 - the error that got us here matters more
+                pass
+        fd, self._aio_fd = self._aio_fd, INVALID_FD
+        if fd != INVALID_FD:
+            os.close(fd)
+        # Only the first rank, which would create the file again: another could remove the file of its next attempt.
+        # There is no next attempt with a broken group, and the first rank may be the one that died.
+        if self._dp.rank == 0 or self._dp.broken:
+            with contextlib.suppress(OSError):
+                os.unlink(self._path)
+
+    def _save_dp(self, obj, use_zipfile, source):
+        try:
+            with self._dp.step(f"planning {self._file_path}") as step:
+                fast = use_zipfile and self._pinned_tensor.device.type == 'cpu'
+                plan = self._make_plan(obj) if fast else None
+                step.value = plan is not None
+        except BaseException:
+            self._dp_failed = True
+            raise
+        if all(step.values):
+            return self._save_plan(plan, source)
+        try:
+            super(FastFileWriter, self).save(obj, use_zipfile)
+        except BaseException as e:
+            self._dp_error = self._dp_error or e
+            raise
+
+    def _write_share(self, plan, source):
+        dp, path = self._dp, self._file_path
+        try:
+            with dp.step(f"comparing what to save to {path}") as step:
+                step.value = plan.identity()
+            require_same([same for same, _ in step.values], f"object to save to {path}")
+            structure = None
+            if any(identity != step.values[0] for identity in step.values):  # pickled on cuda:0, cuda:1, ...
+                with dp.step(f"laying out {path}") as step:
+                    step.value = plan.structure() if dp.rank == 0 else None
+                structure = step.values[0]
+            with dp.step(f"laying out {path}"):
+                if structure is not None and dp.rank != 0:
+                    plan.adopt(structure)
+                if dp.rank == 0:  # before anyone writes: writes that extend a file are serialized by XFS
+                    os.ftruncate(self._aio_fd, plan.n)
+                lo, hi = shares(plan.n, dp.size, math.lcm(DP_UNIT_BYTES, *self._dp_aligns))[dp.rank]
+                plan.share()
+            with dp.step(f"writing {path}") as step:
+                if lo < hi:
+                    self._write_windows(plan, source, lo, hi)
+                step.value = plan.partial()
+            with dp.step(f"completing {path}"):
+                patches = plan.complete(step.values, lo, hi)
+                if patches:
+                    fd = os.open(self._path, os.O_WRONLY)
+                    try:
+                        for offset, data in patches:
+                            self._pwrite_all(fd, data, offset)
+                    finally:
+                        os.close(fd)
+        except BaseException:
+            self._dp_failed = True
+            raise
+
+    def _write_dp(self, buffer):
+        """``write`` for a stream whose size is not known: this rank copies and writes every N-th stripe."""
+        if self._dp_failed or self._dp_error is not None or self._aio_fd == INVALID_FD:
+            raise RuntimeError(f"cannot write to {self._file_path}: it is closed, or an earlier write failed")
+        st = time.time()
+        try:
+            stripe = self._dp_stripe
+            if stripe == 0:
+                raise ValueError(f"the page-locked buffers of dp_group are too small for alignments {self._dp_aligns}")
+            view = memoryview(buffer).cast("B")
+            if len(view) < _DP_CHECKED_WRITE_BYTES:
+                self._dp_crc = zlib.crc32(view, self._dp_crc)
+            done = 0
+            while done < len(view):
+                index, at = divmod(self._file_offset, stripe)
+                n = min(len(view) - done, stripe - at)
+                if index % self._dp.size == self._dp.rank:
+                    if self._dp_writing and self._windows == 1:
+                        self._wait_dp()
+                    t = time.time()
+                    self._dp_bufs[self._dp_slot].narrow(0, at, n).copy_(bytes_to_tensor(view[done:done + n]))
+                    self._incr_stats(AIO_FILL_BUFFER_SEC_KEY, time.time() - t)
+                    self._incr_stats(AIO_FILL_BUFFER_COUNT_KEY)
+                    self._dp_filled = at + n
+                    if self._dp_filled == stripe:
+                        self._submit_dp(stripe, index * stripe)
+                        self._dp_filled = 0
+                done += n
+                self._file_offset += n
+        except BaseException as e:
+            self._dp_error = e
+            raise
+        self._update_write_stats(done, time.time() - st)
+        return done
+
+    def _submit_dp(self, nbytes, offset):
+        t = time.time()
+        if self._dp_writing:
+            self._wait_dp()
+        status = self._dnvme_handle.async_pwrite(self._dp_bufs[self._dp_slot].narrow(0, 0, nbytes), self._aio_fd,
+                                                 offset)
+        if status != 0:
+            raise RuntimeError(f"DeepNVMe could not submit a write to {self._file_path}: status {status}")
+        self._dp_writing = True
+        self._dp_slot = (self._dp_slot + 1) % self._windows
+        self._incr_stats(AIO_WRITE_BYTES_KEY, nbytes)
+        self._incr_stats(AIO_WRITE_SEC_KEY, time.time() - t)
+
+    def _wait_dp(self):
+        self._dp_writing = False  # first: a wait with no write in flight aborts the process
+        self._wait_for_write()
+
+    def _finish_stream_dp(self):
+        """Writes what is left in the buffer: this rank's part of the last stripe."""
+        filled, self._dp_filled = self._dp_filled, 0
+        if filled:
+            start = self._file_offset - filled
+            rest = self._dp_bufs[self._dp_slot]
+            body = filled // self._dp_aligns[self._dp.rank] * self._dp_aligns[self._dp.rank]
+            if body < filled:
+                fd = os.open(self._path, os.O_WRONLY)
+                try:
+                    self._pwrite_all(fd, tensor_to_bytes(rest[body:filled].cpu()), start + body)
+                finally:
+                    os.close(fd)
+                self._incr_stats(SLOW_WRITE_BYTES_KEY, filled - body)
+            if body:
+                self._submit_dp(body, start)
+        if self._dp_writing:
+            self._wait_dp()
+
+    def _close_dp(self):
+        """Puts the file in place once every rank has written and synced its share. Collective, unless an earlier step
+        failed, on every rank."""
+        if self._aio_fd == INVALID_FD:
+            return
+        if self._dp_failed:
+            self._discard_dp()
+            return
+        dp = self._dp
+        try:
+            with dp.step(f"writing {self._file_path}") as step:
+                if self._dp_error is not None:
+                    raise RuntimeError(f"an earlier write failed: {self._dp_error}") from self._dp_error
+                self._finish_stream_dp()
+                os.fsync(self._aio_fd)
+                step.value = self._file_offset, self._dp_crc
+            require_same(step.values, f"bytes to write to {self._file_path}")
+            with dp.step(f"renaming {self._path}"):
+                if dp.rank == 0:
+                    size = os.fstat(self._aio_fd).st_size
+                    if size != self._file_offset:
+                        raise RuntimeError(f"{self._path} has {size} bytes, not {self._file_offset}")
+                    target = self._path[:-len(DP_TMP_SUFFIX)]
+                    os.replace(self._path, target)
+                    self._sync_directory(os.path.dirname(target))
+        except BaseException:
+            self._discard_dp()
+            raise
+        fd, self._aio_fd = self._aio_fd, INVALID_FD
+        os.close(fd)
+
+    @staticmethod
+    def _sync_directory(path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            if e.errno != errno.EINVAL:  # a file system that does not sync directories
+                raise
+        finally:
+            os.close(fd)
 
     def fileno(self):
         self._incr_stats(FILENO_COUNT_KEY)
@@ -303,6 +584,11 @@ class FastFileWriter(BaseFileWriter):
     def __del__(self):
         if getattr(self, '_construction_failed', False):
             return  # the constructor closed the file, and there is nothing to drain
+        if self._dp is not None:
+            if self._aio_fd != INVALID_FD:  # nothing collective here: the other ranks may not be collecting theirs
+                logger.warning(f'[FastFileWriter] {self._file_path} was not closed, and is not written')
+                self._discard_dp()
+            return
         self._fini()
         assert self._aio_fd == INVALID_FD
         assert self._io_buffer.get_offset() == 0, \

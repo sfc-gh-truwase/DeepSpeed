@@ -9,6 +9,7 @@ import weakref
 
 from deepspeed.ops.op_builder import AsyncIOBuilder
 
+from .dp_group import DPGroup, step
 from .fast_file_writer import FastFileWriter, FastFileWriterConfig, _default_num_threads, _new_owned_buffer, _piece_bytes
 from .safetensors_format import Plan, check_little_endian
 
@@ -36,6 +37,12 @@ class FastSafeWriter:
             buffer. Keyword-only, and an error together with ``**kwargs``.
         num_threads: The threads that copy tensors into the buffer. Default: ``min(8, os.cpu_count() or 1)``.
             Keyword-only.
+        dp_group: A ``torch.distributed`` process group whose ranks all have the tensors to save, such as a data parallel
+            group. Every rank must then call ``save`` with the same arguments; each copies and writes 1/N of the file,
+            which is the one that the first rank would write without a group. The ranks must be on one node or
+            share the file system of the file. The file is written as ``path + ".dp_tmp"`` and renamed when every rank
+            has synced its part, and an error on one rank raises on all of them (see ``FastFileWriter``). Every rank
+            has a buffer of ``window_bytes``. Default: None, one writer. Keyword-only.
         **kwargs: The handle and buffer to make without ``config``:
 
             - ``par`` (int, default 4): intra-op parallelism of the DeepNVMe handle. Writes are aligned to
@@ -54,10 +61,11 @@ class FastSafeWriter:
         TypeError: ``config`` is given together with ``kwargs``, or a keyword is not one of ``kwargs``.
         ValueError: ``window_bytes`` is too small for ``par``."""
 
-    def __init__(self, *, config=None, num_threads=None, **kwargs):
+    def __init__(self, *, config=None, num_threads=None, dp_group=None, **kwargs):
         if config is not None and kwargs:
             raise TypeError("FastSafeWriter takes either a config or the arguments of its handle and buffer, not both")
         self._num_threads = num_threads if num_threads is not None else _default_num_threads()
+        self._dp_group, self._dp = dp_group, DPGroup.of(dp_group)
         self._shared = config
         self._handle = self._window = None
         self._buffer = self._free_buffer = None
@@ -138,14 +146,9 @@ class FastSafeWriter:
             opening, writing or syncing the file, after which the file is partly written, and closed.
 
         The file is written, synced and closed when this returns."""
-        if not isinstance(path, (str, os.PathLike)):
-            raise TypeError(f"FastSafeWriter.save needs a file name, not {type(path).__name__}")
-        path = os.fsdecode(path)
-        check_little_endian()
-        plan = Plan(tensors, metadata)  # checks the tensors before the buffer is allocated
-        config = self._config()
-        plan.piece = self._piece(config)
-        writer = FastFileWriter(file_path=path, config=config, num_threads=self._num_threads)
+        with step(self._dp, "FastSafeWriter.save, before it opened the file,"):
+            path, config, plan = self._prepare(tensors, path, metadata)
+        writer = FastFileWriter(file_path=path, config=config, num_threads=self._num_threads, dp_group=self._dp_group)
         try:
             writer._save_plan(plan)
         except BaseException:
@@ -155,6 +158,17 @@ class FastSafeWriter:
                 pass
             raise
         writer.close()
+
+    def _prepare(self, tensors, path, metadata):
+        """The file name, the config to write with and the plan of the file, before anything is opened."""
+        if not isinstance(path, (str, os.PathLike)):
+            raise TypeError(f"FastSafeWriter.save needs a file name, not {type(path).__name__}")
+        path = os.fsdecode(path)
+        check_little_endian()
+        plan = Plan(tensors, metadata)  # checks the tensors before the buffer is allocated
+        config = self._config()
+        plan.piece = self._piece(config)
+        return path, config, plan
 
     def close(self):
         """Frees the page-locked buffer of a writer made from ``kwargs`` (a later ``save`` allocates it again); a

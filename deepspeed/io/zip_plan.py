@@ -20,7 +20,9 @@ Nothing is guessed at run time: ``Plan`` raises ``ValueError`` if the zip is not
 import bisect
 import contextlib
 import functools
+import hashlib
 import pickle
+import re
 import struct
 import types
 import zlib
@@ -180,6 +182,10 @@ def _put_crc(buf, offset, crc):
     buf[offset:offset + 4] = struct.pack("<I", crc)
 
 
+# The location of an accelerator storage in a pickle: BINUNICODE (X and a 4-byte length) and the text
+_DEVICE_TAG = re.compile(rb"X.\0\0\0(cuda|xpu|hpu|npu|mlu|mps|sdaa|supa):\d+", re.DOTALL)
+
+
 def _get_crc(buf, offset):
     return struct.unpack("<I", bytes(buf[offset:offset + 4]))[0]
 
@@ -285,7 +291,8 @@ class Record:
     def __init__(self, name, storage, data, size, central_crc, desc_crc):
         self.name, self.storage, self.data, self.size = name, storage, data, size
         self.central_crc, self.desc_crc = central_crc, desc_crc
-        self.crc, self.pos = 0, 0
+        self.crc, self.pos = 0, 0  # crc is that of the bytes [start, pos)
+        self.start = 0  # not 0 only in a shared plan (None: nothing filled yet)
 
     def memory(self):
         """The storage's bytes: a uint8 numpy array (no copy) for a CPU storage, else a uint8 tensor on its device."""
@@ -343,7 +350,12 @@ class Plan:
     checksums them and adds the zip structure. Each record's CRC is complete once its last piece is filled, which is
     always before the window that holds its data descriptor, its central-directory entry or ``.data/serialization_id``,
     so every patch is in place when that window is filled. Windows must be filled in file order. Raises ``ValueError`` if
-    the zip is not laid out as expected."""
+    the zip is not laid out as expected.
+
+    Several ranks with the same ``obj`` can fill one contiguous share of the file each. No rank then sees all the bytes
+    of a record that crosses from one share to the next, so it cannot know its CRC: each rank calls ``share`` before it
+    fills, the ranks exchange their ``partial()`` CRCs after, and ``complete`` returns the bytes of a share that were
+    filled before their CRCs were known."""
 
     def __init__(self, obj, piece=PIECE_BYTES):
         self.piece = piece
@@ -354,7 +366,12 @@ class Plan:
         with contextlib.ExitStack() as stack:
             skip_data = functools.partial(stack.enter_context, torch.serialization.skip_data())
             torch.save(obj, sink, pickle_module=_recording_pickle(found, skip_data))
-        entries = central_directory(sink, sink.end)
+        self.storages, self.shared = found, False
+        self._lay_out(sink, central_directory(sink, sink.end))
+
+    def _lay_out(self, sink, entries):
+        found = self.storages
+        self.entries = entries
         self.sink, self.n = sink, sink.end
         n = self.n
         self.records, self.id_rec = [], None
@@ -448,16 +465,81 @@ class Plan:
         else:
             crcs = [one(j) for j in jobs]
         for (r, a, b), c in zip(pieces, crcs):
+            if r.start is None:  # the share of this rank may start within the record
+                r.start = r.pos = a
             if a != r.pos:
                 raise ValueError("record pieces filled out of order")
             r.crc, r.pos = crc32_combine(r.crc, c, b - a), b
-            if b == r.size:
+            if b == r.size and r.start == 0:
                 self._finish(r)
-        if self.id_rec is not None and not self.id_done and self.id_rec[2] < hi:
+        if not self.shared and self.id_rec is not None and not self.id_done and self.id_rec[2] < hi:
             if any(r.pos != r.size for r in self.records):
                 raise ValueError("serialization id reached before every tensor record")
             self._finish_id()
         self.sink.copy_into(lo, hi, out)
+
+    # -- one share of the file per rank ------------------------------------------------------------------------------
+
+    def identity(self):
+        """``(digest of the object, digest of the structure bytes)``. Plans of the same object on two ranks have the same
+        first digest, although torch pickles the device of each storage (``cuda:0`` on one rank, ``cuda:1`` on the
+        other): it ignores the indices of devices. If the second digests differ, all must ``adopt`` one structure."""
+        same = hashlib.sha256(repr([(r.name, r.size) for r in self.records]).encode())
+        for name, _, data, size, _ in self.entries:
+            if name.endswith("/data.pkl"):
+                same.update(_DEVICE_TAG.sub(rb"\1", self.sink[data:data + size]))
+        exact = hashlib.sha256(repr(self.sink.starts).encode())
+        for run in self.sink.runs:
+            exact.update(run)
+        return same.hexdigest(), exact.hexdigest()
+
+    def structure(self):
+        """Everything of the file but the tensor data, for ``adopt`` on the other ranks."""
+        return self.sink.starts, self.sink.runs, self.sink.end, self.entries
+
+    def adopt(self, structure):
+        """Lays out this rank's storages as in the ``structure`` of another rank's plan of the same object."""
+        sink = _SparseSink()
+        sink.starts, sink.runs, sink.end, entries = structure
+        self._lay_out(sink, entries)
+
+    def share(self):
+        """This rank will fill only one contiguous share of the file."""
+        self.shared = True
+        for r in self.records:
+            r.start = None
+
+    def partial(self):
+        """``[(record index, start, end, crc)]``: the CRCs of the parts of records in the share that was filled."""
+        return [(i, r.start, r.pos, r.crc) for i, r in enumerate(self.records) if r.start is not None]
+
+    def complete(self, partials, lo, hi):
+        """``[(file offset, bytes)]``: what to write over the filled share ``[lo, hi)``, given the ``partial()`` of every
+        rank: the CRCs of the records that cross shares, and the end of the file, which depends on every CRC."""
+        whole = {}
+        for i, a, b, crc in sorted(part for partial in partials for part in partial):
+            pos, total = whole.get(i, (0, 0))
+            if a != pos:
+                raise ValueError(f"the shares leave out or repeat bytes of {self.records[i].name}")
+            whole[i] = b, crc32_combine(total, crc, b - a)
+        patches = []
+        for i, r in enumerate(self.records):
+            if not r.size:
+                continue
+            pos, crc = whole.get(i, (0, 0))
+            if pos != r.size:
+                raise ValueError(f"the shares leave out bytes of {r.name}")
+            if r.start != 0 or r.pos != r.size:  # else the descriptor was right when it was filled, if it was
+                patches.append((r.desc_crc, r.desc_crc + 4))
+            r.crc = crc
+            self._finish(r)
+        tail = min(self.central.values())
+        if self.id_rec is not None:
+            self._finish_id()
+            tail = min(tail, self.id_rec[2])
+        patches.append((tail, self.n))
+        clipped = [(max(a, lo), min(b, hi)) for a, b in patches]
+        return [(a, self.sink[a:b]) for a, b in clipped if a < b]
 
 
 def plan_selfcheck():

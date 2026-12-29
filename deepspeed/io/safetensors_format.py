@@ -14,6 +14,7 @@ safetensors does.
 
 import bisect
 import collections
+import hashlib
 import json
 import os
 import re
@@ -241,6 +242,21 @@ class Plan:
         else:
             for job in jobs:
                 one(job)
+
+    # -- one share of the file per rank (see ``zip_plan.Plan``): nothing in the header depends on the tensors' bytes -----
+
+    def identity(self):
+        digest = hashlib.sha256(self.head).hexdigest()
+        return digest, digest
+
+    def share(self):
+        pass
+
+    def partial(self):
+        return []
+
+    def complete(self, partials, lo, hi):
+        return []
 
 
 def _is_count(x):

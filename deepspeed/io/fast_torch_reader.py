@@ -10,6 +10,7 @@ import sys
 import torch
 from deepspeed.utils.torch import required_torch_version
 
+from .dp_group import step
 from .fast_file_reader import FastFileReader, FileMap
 
 
@@ -84,6 +85,11 @@ class FastTorchReader:
               (``resize_`` raises).
             - ``direct_par`` (int, default 16): intra-op parallelism of the handles of those direct reads, which is
               how many threads fault in the memory at once.
+            - ``dp_group`` (default None): a ``torch.distributed`` process group whose ranks all load the same file, such
+              as a data parallel group, on one node or from a shared file system. Every rank must then call ``load``
+              with the same arguments (but for the index of the device); each reads 1/N of the tensor bytes and gets
+              the rest from the others, and an error on one rank raises on all of them (see ``FastFileReader``).
+            - ``dp_chunk_bytes`` (int, default 32 MiB): what each rank reads between two exchanges with ``dp_group``.
 
     Raises:
         TypeError: ``reader`` is given together with ``kwargs``.
@@ -137,6 +143,13 @@ class FastTorchReader:
         is therefore not valid while unpickling: with ``weights_only=False``, a ``__setstate__`` that reads tensor
         values sees uninitialized memory. As with ``torch.load(path, mmap=True)``, which also opens the file by name
         more than once, the file must not be replaced or modified while it loads."""
+        with step(self._reader.dp, "FastTorchReader.load, before it read the tensors,"):
+            obj, batch = self._build(path, map_location, pickle_module, weights_only, pickle_load_args)
+        batch.read()
+        return obj
+
+    def _build(self, path, map_location, pickle_module, weights_only, pickle_load_args):
+        """The object, and the batch that reads the bytes of its storages."""
         device = _load_device(map_location)
         path = _check_loadable(path)
         kwargs = dict(pickle_load_args, weights_only=weights_only)
@@ -157,9 +170,7 @@ class FastTorchReader:
                 raise RuntimeError(f"a storage of {path} is not a mapping of the file")
             return batch.add(offset, nbytes, target)
 
-        obj = torch.load(path, map_location=place, mmap=True, **kwargs)
-        batch.read()
-        return obj
+        return torch.load(path, map_location=place, mmap=True, **kwargs), batch
 
     def close(self):
         """Frees the page-locked buffers of a reader that this object made (a later ``load`` allocates them again); a

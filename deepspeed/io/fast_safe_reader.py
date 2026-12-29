@@ -8,6 +8,7 @@ import os
 
 import torch
 
+from .dp_group import step
 from .fast_file_reader import FastFileReader
 from .safetensors_format import check_little_endian, read_header, torch_dtype_and_shape
 
@@ -43,6 +44,11 @@ class FastSafeReader:
               (``resize_`` raises).
             - ``direct_par`` (int, default 16): intra-op parallelism of the handles of those direct reads, which is
               how many threads fault in the memory at once.
+            - ``dp_group`` (default None): a ``torch.distributed`` process group whose ranks all load the same file, such
+              as a data parallel group, on one node or from a shared file system. Every rank must then call ``load``
+              with the same arguments (but for the index of the device); each reads 1/N of the tensor bytes and gets
+              the rest from the others, and an error on one rank raises on all of them (see ``FastFileReader``).
+            - ``dp_chunk_bytes`` (int, default 32 MiB): what each rank reads between two exchanges with ``dp_group``.
 
     Raises:
         TypeError: ``reader`` is given together with ``kwargs``.
@@ -88,6 +94,13 @@ class FastSafeReader:
         ``device``, and one ``FastFileReader.batch`` reads them all: host tensors of at least ``direct_min_bytes``
         straight into their memory, the others through the page-locked windows, and the copies to an accelerator have
         completed when ``load`` returns. The file must not be replaced or modified while it loads."""
+        with step(self._reader.dp, "FastSafeReader.load, before it read the tensors,"):
+            tensors, batch = self._build(path, device)
+        batch.read()
+        return tensors
+
+    def _build(self, path, device):
+        """The tensors, and the batch that reads their bytes."""
         if not isinstance(device, (str, torch.device)):
             raise TypeError("FastSafeReader.load needs device to be a device string or a torch.device, "
                             f"not {type(device).__name__}")
@@ -105,8 +118,7 @@ class FastSafeReader:
         for name, (begin, end), dtype, shape in layout:
             storage = batch.add(start + begin, end - begin, device)
             tensors[name] = torch.empty(0, dtype=dtype, device=storage.device).set_(storage, 0, shape)
-        batch.read()
-        return tensors
+        return tensors, batch
 
     def close(self):
         """Frees the page-locked buffers of a reader that this object made (a later ``load`` allocates them again); a
