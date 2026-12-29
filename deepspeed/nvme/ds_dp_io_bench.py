@@ -19,9 +19,9 @@ It needs ``size_gib`` of free memory per GPU twice over (the state and what is l
 loads to it. The drives need room for two files. On the CPU, add ``--device cpu --size_gib 1``.
 
 The time of a run is that of the slowest rank, from a barrier. A save includes the fsync. Every configuration keeps its
-handles and buffers from run to run, and its first run, which allocates them, is not counted. Reads and writes are O_DIRECT,
-so the page cache does not need to be dropped. GiB/s is the size of the file over the time, for loads too, where
-``all`` reads N times that from the drives."""
+handles and buffers from run to run, and its first run, which allocates them, is not counted. Not every read is O_DIRECT,
+so the page cache of the file is dropped before every load. GiB/s is the size of the file over the time, for loads too,
+where ``all`` reads N times that from the drives (fewer if the page cache serves some ranks)."""
 
 import argparse
 import functools
@@ -86,6 +86,14 @@ def timed(call, device):
     seconds = torch.tensor([time.perf_counter() - start], dtype=torch.float64, device=device)
     dist.all_reduce(seconds, dist.ReduceOp.MAX)
     return seconds.item(), result
+
+
+def drop_cache(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
 
 
 def same_files(a, b):
@@ -172,6 +180,8 @@ def main():
                     seconds = []
                     for _ in range(args.runs + 1):
                         loaded = None  # freed before the next load is timed
+                        if rank == 0:  # not all reads are O_DIRECT: start every load from the drives
+                            drop_cache(paths["dp"])
                         second, loaded = timed(functools.partial(reader.load, paths["dp"], target), device)
                         seconds.append(second)
                     if args.verify:
