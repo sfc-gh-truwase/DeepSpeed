@@ -92,8 +92,7 @@ class DPGroup:
 
     def exchange_device(self):
         """Where tensors must be for the fastest all-gather: the accelerator if the group has a backend for it other
-        than gloo (which would copy them through the host), also for results that go to the host, because gloo's
-        transport within a node is TCP; else the host."""
+        than gloo (which would copy them through the host), else the host."""
         backends = dist.BackendConfig(dist.get_backend_config(self.group)).get_device_backend_map()
         name = get_accelerator().device_name()
         if name != "cpu" and backends.get(name, "gloo") != "gloo":
@@ -126,8 +125,8 @@ class DPExchange:
     at most ``chunk`` bytes. In each round rank r reads chunk r into ``send`` (``own`` lists the parts of the file it
     is made of), and ``run`` all-gathers the chunks into ``recv`` and copies them to the storages. The number of
     collectives depends on the number of bytes, not of tensors, and the staging memory is ``(N + 1) * chunk`` bytes
-    on the device of the collective, plus ``N * chunk`` pinned bytes when that is an accelerator and storages are on the
-    host. The last round is cut in N equal chunks, so that a small file is shared out too."""
+    on the device of the collective. It is for storages on an accelerator: those on the host do not need the bytes to be
+    sent (see ``dp_host``). The last round is cut in N equal chunks, so that a small file is shared out too."""
 
     def __init__(self, dp, items, chunk):
         self.dp, self.items = dp, []
@@ -148,9 +147,6 @@ class DPExchange:
         largest = max((size for _, size in self.rounds), default=0)
         self.send = torch.empty(largest, dtype=torch.uint8, device=self.device)
         self.recv = torch.empty(largest * dp.size, dtype=torch.uint8, device=self.device)
-        self.host = None
-        if self.device.type != "cpu" and any(d.type == "cpu" for d in self.devices):
-            self.host = get_accelerator().pin_empty(largest * dp.size, dtype=torch.uint8)
 
     def signature(self):
         """What must be the same on every rank for the collectives to match and the bytes to be the right ones."""
@@ -178,12 +174,10 @@ class DPExchange:
         self.done += 1
         self.dp.all_gather(self.recv[:size * self.dp.size], self.send[:size])
         end = min(self.total, start + size * self.dp.size)
-        if self.host is not None:
-            self.host[:end - start].copy_(self.recv[:end - start])
         for i, a, n, at in self._parts(start, end):
             dst = self.items[i][2]
-            src = self.host if self.host is not None and dst.device.type == "cpu" else self.recv
-            dst[a:a + n].copy_(src[at:at + n], non_blocking=src.device.type != "cpu" and dst.device.type != "cpu")
+            dst[a:a + n].copy_(self.recv[at:at + n],
+                               non_blocking=self.device.type != "cpu" and dst.device.type != "cpu")
 
     def drain(self):
         """After a failure on this rank: joins the collectives of the remaining rounds, which the other ranks are in or

@@ -4,8 +4,10 @@
 # DeepSpeed Team
 """The ``dp_group`` of the fast writers and readers: the ranks of a group write one file together, the same as one writer
 writes, and load a file together, with the same result on every rank as a load on its own. On the CPU, with gloo."""
+import gc
 import os
 import pathlib
+import socket
 import subprocess
 import sys
 import textwrap
@@ -19,9 +21,10 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.io import (FastFileReader, FastFileWriter, FastFileWriterConfig, FastSafeReader, FastSafeWriter,
                           FastTorchReader, FastTorchWriter)
 from deepspeed.io import dp_group as dp_module
-from deepspeed.io import fast_file_writer, fast_safe_writer, fast_torch_writer, zip_plan
+from deepspeed.io import dp_host, fast_file_reader, fast_file_writer, fast_safe_writer, fast_torch_writer, zip_plan
 from deepspeed.io.constants import AIO_WRITE_BYTES_KEY, SLOW_WRITE_BYTES_KEY
 from deepspeed.io.dp_group import DPExchange, DPGroupError, shares
+from deepspeed.io.dp_host import SharedBytes, spans_of, split
 from deepspeed.ops.op_builder import AsyncIOBuilder
 
 from unit.common import DistributedTest
@@ -116,8 +119,8 @@ def _check_save(face, obj, tmpdir, name="ckpt", **kwargs):
     return path
 
 
-def _check_load(face, obj, tmpdir, dp, one):
-    """``dp`` and ``one`` are readers with and without the group."""
+def _check_load(face, obj, tmpdir, dp, one, slack=None):
+    """``dp`` and ``one`` are readers with and without the group. ``slack``: how much more than 1/N a rank may read."""
     path = _shared_path(tmpdir, "ckpt")
     _reference(face, obj, path)
     dp._reader.stat["bytes"] = one._reader.stat["bytes"] = 0
@@ -128,7 +131,8 @@ def _check_load(face, obj, tmpdir, dp, one):
     total = torch.tensor([dp_bytes])
     dist.all_reduce(total)
     assert total.item() == one_bytes  # every byte is read once
-    assert dp_bytes <= one_bytes // dist.get_world_size() + dp._reader.dp_chunk_bytes
+    assert dp_bytes <= one_bytes // dist.get_world_size() + (slack or dp._reader.dp_chunk_bytes)
+    return got
 
 
 def _raises_everywhere(call, own, own_rank=1):
@@ -143,6 +147,18 @@ def _raises_everywhere(call, own, own_rank=1):
 
 def _fail(*args, **kwargs):
     raise OSError("injected")
+
+
+def _shared_memory():
+    """The memory files of loads that this process has open or mapped. The kernel frees one that no process has."""
+    gc.collect()  # a caught exception can keep the frames of a load
+    links = []
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            links.append(os.readlink(f"/proc/self/fd/{fd}"))
+        except FileNotFoundError:  # that of the listing
+            pass
+    return [x for x in links + pathlib.Path("/proc/self/maps").read_text().splitlines() if "deepspeed-dp-load" in x]
 
 
 class _GlooTest(DistributedTest):
@@ -368,7 +384,17 @@ class TestDPStream(_GlooTest):
 
 
 @pytest.mark.parametrize("face", ["torch", "safe"])
-class TestDPLoad(_GlooTest):
+class TestDPLoadExchange(_GlooTest):
+    """The path of loads to an accelerator: the ranks send each other what they read."""
+
+    def run(self, **kwargs):
+        """Runs a test in a rank, where loads to the host take the path of those to an accelerator, which the CPU has not. A
+        fixture would patch only the process that starts the ranks."""
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(FastFileReader, "_fill_host",
+                          lambda self, path, size, items, image: self._fill_exchange(path, size, items))
+            patch.setattr(SharedBytes, "__init__", _fail)
+            super().run(**kwargs)
 
     @pytest.mark.parametrize("double_buffer", [True, False])
     @pytest.mark.parametrize("chunk", [100_003, 4 * MIB])
@@ -432,6 +458,173 @@ class TestDPLoad(_GlooTest):
                 _check_load(face, _states()["many_units"], tmpdir, dp, one)
 
 
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("face", ["torch", "safe"])
+class TestDPLoadHost(_GlooTest):
+    """Loads to the host: the ranks read into shared memory, and copy the bytes from there or map them (``shared``)."""
+
+    def test_every_rank_gets_what_it_loads_on_its_own(self, face, shared, tmpdir):
+        _require_aio()
+        with _reader(face, dist.group.WORLD, dp_host_shared=shared) as dp, _reader(face) as one:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(dp_module.DPGroup, "all_gather", _fail)  # no collective carries the bytes
+                for name, obj in _states().items():
+                    slack = dp_host.HUGE_PAGE if name == "many_units" else MIB // 8
+                    got = _check_load(face, obj, tmpdir, dp, one, slack)
+                    assert bool(_shared_memory()) == (shared and name != "no_tensor")
+                    del got
+                    assert not _shared_memory()
+
+    def test_a_rank_can_write_to_its_tensors(self, face, shared, tmpdir):
+        _require_aio()
+        rank, obj, path = dist.get_rank(), _states()["many_units"], _shared_path(tmpdir, "ckpt")
+        _reference(face, obj, path)
+        with _reader(face, dist.group.WORLD, dp_host_shared=shared) as reader:
+            got = reader.load(path)
+        _assert_equal({k: got[k] for k in obj}, obj)
+        dist.barrier()
+        for r in range(dist.get_world_size()):
+            if r == rank:
+                got["last"].fill_(r)
+                got["big"][::1000] = r
+            dist.barrier()
+            if r > rank:  # the writes of the later ranks are not seen here
+                assert (got["last"] == rank).all() and (got["big"][::1000] == rank).all()
+        assert torch.equal(got["layer.0.weight"], obj["layer.0.weight"])
+        want = obj["big"].clone()
+        want[::1000] = rank
+        assert torch.equal(got["big"].view(torch.uint8), want.view(torch.uint8))
+        assert pathlib.Path(path).stat().st_size and torch.equal(reader.load(path)["last"], obj["last"])
+
+    def test_resize(self, face, shared, tmpdir):
+        """As without the group, unless the memory is shared."""
+        _require_aio()
+        path = _shared_path(tmpdir, "ckpt")
+        _reference(face, {"a": _bytes(5000, 1)}, path)
+        with _reader(face, dist.group.WORLD, dp_host_shared=shared) as reader:
+            storage = reader.load(path)["a"].untyped_storage()
+        if shared:
+            with pytest.raises(RuntimeError, match="not resizable"):
+                storage.resize_(10_000)
+        else:
+            storage.resize_(10_000)
+
+    def test_an_error_on_one_rank_raises_on_all_and_leaves_no_memory(self, face, shared, tmpdir):
+        _require_aio()
+        obj, path = _states()["many_units"], _shared_path(tmpdir, "ckpt")
+        _reference(face, obj, path)
+        shm = set(os.listdir("/dev/shm"))
+        with _reader(face, dist.group.WORLD, dp_host_shared=shared) as reader:
+            wait = fast_file_reader._wait
+
+            def wait_and_fail(handle, submitted):
+                wait(handle, submitted)
+                raise OSError("injected")
+
+            for owner, name, broken in [(FastFileReader, "batch", _fail), (dp_host.mmap, "mmap", _fail),
+                                        (SharedBytes, "name", _fail), (SharedBytes, "open", _fail),
+                                        (fast_file_reader, "_wait", wait_and_fail),
+                                        (SharedBytes, "map_into" if shared else "copy", _fail)]:
+                with pytest.MonkeyPatch.context() as patch:
+                    if dist.get_rank() == 1:
+                        patch.setattr(owner, name, broken)
+                    _raises_everywhere(lambda: reader.load(path), OSError)
+                assert not _shared_memory(), name
+            got = reader.load(path)  # the group and the reader still work
+        _assert_equal({k: got[k] for k in obj}, obj)
+        del got
+        assert not _shared_memory()
+        dist.barrier()
+        assert not [f for f in set(os.listdir("/dev/shm")) - shm if "deepspeed-dp" in f]
+
+    def test_ranks_on_two_nodes_raise(self, face, shared, tmpdir):
+        _require_aio()
+        obj, path = _states()["unaligned"], _shared_path(tmpdir, "ckpt")
+        _reference(face, obj, path)
+        with _reader(face, dist.group.WORLD, dp_host_shared=shared) as reader:
+            with pytest.MonkeyPatch.context() as patch:
+                if dist.get_rank() == 1:
+                    patch.setattr(socket, "gethostname", lambda: "elsewhere")
+                with pytest.raises(DPGroupError, match="must be on one node.*elsewhere"):
+                    reader.load(path)
+            assert not _shared_memory()
+            got = reader.load(path)
+        _assert_equal({k: got[k] for k in obj}, obj)
+
+    def test_ranks_that_load_different_files_raise(self, face, shared, tmpdir):
+        _require_aio()
+        path = _shared_path(tmpdir, "ckpt")
+        for rank in range(dist.get_world_size()):
+            _reference(face, {"a": _bytes(5000 + 100 * rank, 1)}, path + str(rank))
+        with _reader(face, dist.group.WORLD, dp_host_shared=shared) as reader:
+            with pytest.raises(DPGroupError, match="do not have the same file, ranges or devices"):
+                reader.load(path + str(dist.get_rank()))
+
+    @pytest.mark.parametrize("broken", ["nothing", "wrong_bytes"])
+    def test_negative_control(self, face, shared, broken, tmpdir):
+        """The comparison with a load without the group fails, on every rank, if one rank does not read its part or reads
+        the wrong bytes."""
+        _require_aio()
+        reads = SharedBytes.reads
+        with pytest.MonkeyPatch.context() as patch:
+            if dist.get_rank() == 1:
+                patch.setattr(
+                    SharedBytes, "reads", lambda self, *args: []
+                    if broken == "nothing" else [(off - 4096, n, m) for off, n, m in reads(self, *args)])
+            with _reader(face, dist.group.WORLD, dp_host_shared=shared) as dp, _reader(face) as one:
+                with pytest.raises(AssertionError):
+                    _check_load(face, _states()["many_units"], tmpdir, dp, one)
+
+
+class TestDPLoadHostTorch(_GlooTest):
+
+    @pytest.mark.parametrize("shared", [False, True])
+    def test_shared_storages_and_strides(self, shared, tmpdir):
+        _require_aio()
+        base = _bytes(6 * MIB, 1)
+        obj = {"base": base, "view": base[MIB:3 * MIB], "tied": base, "t": base[:MIB].view(1024, 1024).t(), "step": 7}
+        path = _shared_path(tmpdir, "ckpt")
+        _reference("torch", obj, path)
+        with _reader("torch", dist.group.WORLD, dp_host_shared=shared) as reader:
+            got = reader.load(path)
+        assert got.pop("step") == 7
+        for name, t in got.items():
+            assert torch.equal(t, obj[name]) and t.stride() == obj[name].stride()
+            assert t.untyped_storage().data_ptr() == got["base"].untyped_storage().data_ptr()
+        got["base"][MIB] = 1 + obj["view"][0] % 2
+        assert got["view"][0] == got["tied"][MIB] == 1 + obj["view"][0] % 2
+
+    def test_there_is_one_copy_until_all_ranks_drop_it(self, tmpdir):
+        """What the ranks only read is in memory once (``Pss`` is a page's size over the number of processes that map it),
+        and stays for the others when a rank drops its tensors."""
+        _require_aio()
+        obj, path = {"a": _bytes(24 * MIB, 1), "b": _bytes(8 * MIB, 2)}, _shared_path(tmpdir, "ckpt")
+        _reference("torch", obj, path)
+        with _reader("torch", dist.group.WORLD, dp_host_shared=True) as reader:
+            got = reader.load(path)
+        _assert_equal(got, obj)  # which maps every page
+        dist.barrier()
+        sizes, inside = {"Rss": 0, "Pss": 0}, False
+        for line in pathlib.Path("/proc/self/smaps").read_text().splitlines():
+            name, _, rest = line.partition(":")
+            if "-" in line.split()[0]:
+                inside = "deepspeed-dp-load" in line
+            elif inside and name in sizes:
+                sizes[name] += int(rest.split()[0]) << 10
+        dist.barrier()
+        assert sizes["Rss"] >= 32 * MIB
+        assert sizes["Pss"] <= 1.1 * sizes["Rss"] / dist.get_world_size()
+        if dist.get_rank() == 0:
+            got = None
+            assert not _shared_memory()
+        dist.barrier()
+        if got is not None:
+            _assert_equal(got, obj)
+            del got["a"]  # any tensor keeps the memory
+            assert _shared_memory()
+            _assert_equal(got, {"b": obj["b"]})
+
+
 @pytest.mark.parametrize("face", ["torch", "safe"])
 class TestDPGroups(_GlooTest):
     world_size = 4
@@ -474,6 +667,67 @@ def test_shares_cover_the_file_in_order():
             assert all(a[1] == b[0] for a, b in zip(got, got[1:]))
             assert all(lo % 1000 == 0 for lo, _ in got if lo != n)
             assert all(abs((hi - lo) - n / size) <= 1000 for lo, hi in got)
+
+
+def test_split_covers_the_spans_in_equal_parts():
+    huge, block = dp_host.HUGE_PAGE, dp_host.BLOCK
+    for ranges in ([(0, 1)], [(5000, 100), (4096 * 9, 1)], [(7, 100 * MIB)], [(10 * MIB, 90 * MIB), (500 * MIB, 3),
+                                                                              (900 * MIB + 1, 200 * MIB)]):
+        spans = spans_of(ranges)
+        assert all(any(a <= off and off + n <= b for a, b in spans) for off, n in ranges)
+        total = sum(b - a for a, b in spans)
+        for size in (2, 3, 8):
+            bounds = split(spans, size)
+            unit = huge if total // size >= 8 * huge else block
+            assert len(bounds) == size + 1 and bounds == sorted(bounds)
+            assert bounds[0] <= spans[0][0] and bounds[-1] == spans[-1][1]
+            assert all(b % unit == 0 for b in bounds[:-1])
+            for lo, hi in zip(bounds, bounds[1:]):
+                assert sum(max(0, min(b, hi) - max(a, lo)) for a, b in spans) <= total / size + unit
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_a_rank_that_dies_in_a_load_leaves_no_memory(shared, tmpdir):
+    """The others raise, and have nothing of the shared memory; what the dead rank had, the kernel has freed."""
+    _require_aio()
+    path = str(tmpdir.join("ckpt"))
+    _save("torch", {"a": _bytes(20 * MIB, 1)}, path)
+    script = tmpdir.join("die.py")
+    script.write(
+        textwrap.dedent("""
+        import gc, os, sys, torch, torch.distributed as dist
+        from deepspeed.io import FastFileReader, FastTorchReader
+        rank = int(sys.argv[1])
+        dist.init_process_group("gloo", init_method="file://" + sys.argv[2], rank=rank, world_size=2)
+        if rank == int(sys.argv[4]):
+            FastFileReader._fill_direct = lambda *a: os.kill(os.getpid(), 9)
+        reader = FastTorchReader(par=1, direct_par=2, dp_group=dist.group.WORLD, dp_host_shared=sys.argv[5] == "True")
+        try:
+            reader.load(sys.argv[3])
+        except RuntimeError as e:
+            print("raised", type(e).__name__, flush=True)
+        else:
+            os._exit(0)
+        gc.collect()
+        fds = [os.readlink(f"/proc/self/fd/{fd}") for fd in os.listdir("/proc/self/fd") if os.path.lexists(f"/proc/self/fd/{fd}")]
+        left = [x for x in fds + open("/proc/self/maps").read().splitlines() if "deepspeed-dp-load" in x]
+        os._exit(4 if left else 3)
+        """))
+    env = dict(os.environ, PYTHONPATH=str(pathlib.Path(deepspeed.__file__).parents[1]))
+    for dying in (0, 1):
+        store = str(tmpdir.join(f"store{dying}"))
+        ranks = [
+            subprocess.Popen(
+                [sys.executable, str(script),
+                 str(rank), store, path, str(dying),
+                 str(shared)], env=env) for rank in range(2)
+        ]
+        try:
+            codes = [p.wait(timeout=240) for p in ranks]
+        finally:
+            for p in ranks:
+                p.kill()
+        assert codes[dying] == -9 and codes[1 - dying] == 3
 
 
 def test_a_rank_that_dies_leaves_no_file(tmpdir):

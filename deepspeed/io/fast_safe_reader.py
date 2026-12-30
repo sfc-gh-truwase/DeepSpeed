@@ -48,7 +48,12 @@ class FastSafeReader:
               as a data parallel group, on one node or from a shared file system. Every rank must then call ``load``
               with the same arguments (but for the index of the device); each reads 1/N of the tensor bytes and gets
               the rest from the others, and an error on one rank raises on all of them (see ``FastFileReader``).
-            - ``dp_chunk_bytes`` (int, default 32 MiB): what each rank reads between two exchanges with ``dp_group``.
+            - ``dp_chunk_bytes`` (int, default 32 MiB): what each rank reads between two exchanges with ``dp_group``, for
+              tensors on an accelerator.
+            - ``dp_host_shared`` (bool, default False): with ``dp_group``, do not copy host tensors out of the memory
+              that the ranks read them into, and share. They are copy-on-write: a rank's writes stay its own, and copy the
+              page. They cannot be resized, and the memory of the whole load is freed when no rank uses any of it.
+            - ``dp_copy_threads`` (int, default a rank's share of the CPUs, at most 16): the threads of that copy.
 
     Raises:
         TypeError: ``reader`` is given together with ``kwargs``.

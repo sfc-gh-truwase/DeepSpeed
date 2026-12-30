@@ -7,7 +7,8 @@ readers:
 
 - save: the first rank writes the whole file (``one``), or every rank writes 1/N of it (``dp``);
 - load: every rank reads the whole file (``all``), or 1/N of it and gets the rest from the others (``dp``), to the
-  accelerator and to the host.
+  accelerator and to the host. On the host the ranks read into shared memory: ``dp`` copies the state from there to memory
+  of each rank, and ``dp-shared`` (``dp_host_shared``) maps it, so that its pages are only mapped when they are used.
 
 On a node with 8 GPUs, from the root of the repository, with a directory on the local NVMe drives (a RAID-0 of them,
 to use more than one):
@@ -16,12 +17,17 @@ to use more than one):
         --size_gib 32 --verify --json dp_io.json
 
 It needs ``size_gib`` of free memory per GPU twice over (the state and what is loaded), and per rank on the host for the
-loads to it. The drives need room for two files. On the CPU, add ``--device cpu --size_gib 1``.
+loads to it, and once more for the shared memory of ``dp``. The drives need room for two files. On the CPU, add ``--device cpu --size_gib 1``.
 
 The time of a run is that of the slowest rank, from a barrier. A save includes the fsync. Every configuration keeps its
 handles and buffers from run to run, and its first run, which allocates them, is not counted. Not every read is O_DIRECT,
 so the page cache of the file is dropped before every load. GiB/s is the size of the file over the time, for loads too,
-where ``all`` reads N times that from the drives (fewer if the page cache serves some ranks)."""
+where ``all`` reads N times that from the drives (fewer if the page cache serves some ranks).
+
+``--phases`` also prints where the time of ``dp`` and ``dp-shared`` loads to the host goes, each phase on its slowest rank
+(so they add up to more than the time of the load): ``allocate`` the shared memory, ``read`` this rank's part, ``wait`` for
+the other ranks' reads, ``copy`` or ``map`` the bytes, ``free`` the shared memory. ``touch`` is not in the time of the load:
+it is what the first access to every page of the loaded state takes after it, which for ``dp-shared`` are page faults."""
 
 import argparse
 import functools
@@ -51,6 +57,8 @@ def parse_args():
     parser.add_argument("--par", type=int, default=4, help="intra-op parallelism of the DeepNVMe handles")
     parser.add_argument("--window_mib", type=int, default=512, help="pinned memory of each writer and reader")
     parser.add_argument("--chunk_mib", type=int, default=32, help="what a rank reads between two exchanges")
+    parser.add_argument("--copy_threads", type=int, help="threads of a rank for the copy of dp loads to the host")
+    parser.add_argument("--phases", action="store_true", help="print the phases of dp loads to the host")
     parser.add_argument("--verify", action="store_true", help="compare the files, and what is loaded with the state")
     parser.add_argument("--json", help="also write the results to this file")
     args = parser.parse_args()
@@ -106,6 +114,12 @@ def same_files(a, b):
                 return True
 
 
+def touch(state):
+    """Reads one byte of every page."""
+    for t in state.values():
+        bytes_of(t)[::4096].max()
+
+
 def check(ok, what, device):
     """Raises on every rank if ``ok`` is False on any."""
     flag = torch.tensor([int(ok)], device=device)
@@ -133,7 +147,13 @@ def main():
     handle = dict(par=args.par, window_bytes=args.window_mib << 20)
     results = []
 
-    def report(kind, face, how, dest, seconds, nbytes):
+    def slowest(phases):
+        """The median over the counted runs of each phase, on its slowest rank."""
+        values = torch.tensor([list(p.values()) for p in phases[1:]], dtype=torch.float64, device=device)
+        dist.all_reduce(values, dist.ReduceOp.MAX)
+        return {name: statistics.median(column) for name, column in zip(phases[0], values.t().tolist())}
+
+    def report(kind, face, how, dest, seconds, nbytes, phases=None):
         median = statistics.median(seconds[1:])
         results.append(
             dict(op=kind,
@@ -145,12 +165,15 @@ def main():
                  first_run_s=seconds[0],
                  runs_s=seconds[1:],
                  median_s=median,
-                 gib_per_s=nbytes / GIB / median))
+                 gib_per_s=nbytes / GIB / median,
+                 phases_s=phases))
         if rank == 0:
             print(
-                f"{kind:4} {face:5} {how:3} {dest or '-':4}  median {median:8.3f} s  {nbytes / GIB / median:8.2f} GiB/s"
+                f"{kind:4} {face:5} {how:9} {dest or '-':4}  median {median:8.3f} s  {nbytes / GIB / median:8.2f} GiB/s"
                 f"  (runs {', '.join(f'{s:.3f}' for s in seconds[1:])}; first {seconds[0]:.3f})",
                 flush=True)
+            if phases:
+                print("     phases: " + ", ".join(f"{name} {s:.3f}" for name, s in phases.items()), flush=True)
 
     if rank == 0:
         print(f"{ranks} ranks, {args.size_gib} GiB in {len(state)} tensors on {args.device}, {args.dir}", flush=True)
@@ -172,24 +195,30 @@ def main():
             if args.verify:
                 check(rank != 0 or same_files(*paths.values()), f"{face}: the files differ", device)
             for dest in args.dest:
-                for how in ("all", "dp"):
-                    reader = READERS[face](dp_group=group if how == "dp" else None,
+                for how in ("all", "dp", "dp-shared") if dest == "cpu" else ("all", "dp"):
+                    reader = READERS[face](dp_group=None if how == "all" else group,
                                            dp_chunk_bytes=args.chunk_mib << 20,
+                                           dp_host_shared=how == "dp-shared",
+                                           dp_copy_threads=args.copy_threads,
                                            **handle)
                     target = str(device) if dest == "cuda" else "cpu"
-                    seconds = []
+                    seconds, phases = [], []
                     for _ in range(args.runs + 1):
                         loaded = None  # freed before the next load is timed
                         if rank == 0:  # not all reads are O_DIRECT: start every load from the drives
                             drop_cache(paths["dp"])
                         second, loaded = timed(functools.partial(reader.load, paths["dp"], target), device)
                         seconds.append(second)
+                        if args.phases and dest == "cpu" and how != "all":
+                            start = time.perf_counter()
+                            touch(loaded)
+                            phases.append({**reader._reader.dp_phases, "touch": time.perf_counter() - start})
                     if args.verify:
                         ok = loaded.keys() == state.keys() and all(
                             torch.equal(bytes_of(t.to(device)), bytes_of(state[name])) for name, t in loaded.items())
                         check(ok, f"{face}: a load to {dest} ({how}) differs from the state", device)
                     reader.close()
-                    report("load", face, how, dest, seconds, nbytes)
+                    report("load", face, how, dest, seconds, nbytes, slowest(phases) if phases else None)
         finally:
             if rank == 0:
                 for path in paths.values():
@@ -198,12 +227,13 @@ def main():
     if rank == 0:
         for op, base in (("save", "one"), ("load", "all")):
             for r in results:
-                if r["op"] == op and r["how"] == "dp":
+                if r["op"] == op and r["how"].startswith("dp"):
                     other = next(
                         b for b in results
                         if b["op"] == op and b["how"] == base and (b["format"], b["dest"]) == (r["format"], r["dest"]))
-                    print(f"{op} {r['format']:5} {r['dest'] or '-':4}: dp is {other['median_s'] / r['median_s']:.2f}x "
-                          f"as fast as {base}")
+                    print(
+                        f"{op} {r['format']:5} {r['dest'] or '-':4}: {r['how']} is {other['median_s'] / r['median_s']:.2f}x "
+                        f"as fast as {base}")
         if args.verify:
             print("verified: the files are identical, and every load gives the saved state")
         if args.json:

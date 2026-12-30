@@ -15,6 +15,7 @@ storages (host memory or an accelerator); ``FastTorchReader.load`` uses it to re
 import ctypes
 import errno
 import functools
+import hashlib
 import mmap
 import os
 import time
@@ -24,7 +25,8 @@ import torch
 from deepspeed.accelerator import get_accelerator
 from deepspeed.ops.op_builder import AsyncIOBuilder
 
-from .dp_group import DPExchange, DPGroup, require_same
+from .dp_group import DPExchange, DPGroup, DPGroupError, require_same
+from .dp_host import HostImage, SharedBytes, copy_threads, node_id, spans_of, split
 
 BLOCK = 4096
 _GAP = 1 << 20  # source ranges this close together are read as one
@@ -118,12 +120,13 @@ class _ReadBatch:
     already queued.
 
     With the ``dp_group`` of the reader, every rank must ``add`` the same ranges (to its own device) and call ``read``,
-    which is collective: each rank reads 1/N of the bytes, through the windows also for large host storages, and the
-    ranks exchange them. A failed read on one rank raises on every rank."""
+    which is collective: each rank reads 1/N of the bytes, and the ranks exchange or share them (see ``FastFileReader``).
+    A failed read on one rank raises on every rank."""
 
     def __init__(self, reader, path):
         self.reader, self.path, self.size = reader, path, os.path.getsize(path)
         self.items, self.directs, self.done = [], [], False
+        self.image = None  # where the host storages are with dp_host_shared
 
     def _check_open(self):
         if self.done:
@@ -139,11 +142,17 @@ class _ReadBatch:
         if not nbytes:
             return torch.UntypedStorage(0, device=device)
         reader = self.reader
+        if device.type == "cpu" and reader.dp is not None and reader.dp_host_shared:
+            if self.image is None:
+                self.image = HostImage(self.size)
+            out = self.image.storage(offset, nbytes)
+            self.items.append((offset, nbytes, out))
+            return out
         if device.type == "cpu" and reader.direct_min_bytes and nbytes >= reader.direct_min_bytes:
             out, whole = reader._direct_storage(nbytes, offset % BLOCK)
             if reader.dp is None:
                 self.directs.append((offset, nbytes, whole))
-            else:  # the same storage, filled by the exchange
+            else:  # the same storage, filled from the memory that the ranks share
                 self.items.append((offset, nbytes, out))
             return out
         out = torch.UntypedStorage(nbytes, device=device)
@@ -158,7 +167,8 @@ class _ReadBatch:
         if self.reader.dp is None:
             self.reader._fill(self.path, items, directs)
         else:
-            self.reader._fill_dp(self.path, self.size, items)
+            image, self.image = self.image, None
+            self.reader._fill_dp(self.path, self.size, items, image)
 
 
 class FastFileReader:
@@ -171,12 +181,24 @@ class FastFileReader:
 
     ``dp_group`` is an optional ``torch.distributed`` process group whose ranks all read the same ranges of the same
     files with ``batch``, as the ranks of a data parallel group load the same model state. Each rank then reads 1/N of
-    the bytes, in chunks of ``dp_chunk_bytes``, and gets the rest from the others in an all-gather per N chunks: on the
-    accelerator if the group has a backend for it (NCCL), also for host storages, else on the host (gloo). It takes
-    ``(N + 1) * dp_chunk_bytes`` more memory there while it reads, and ``N * dp_chunk_bytes`` of pinned memory for host
-    storages when the all-gather is on the accelerator. It pays only where the exchange is faster than the drives are for
-    each rank when all of them read at once: not with gloo, which moves about 1 GiB/s within a node. The ranks must be on one node or share the file system of the
-    files. ``read_ranges``, ``read_tensors`` and ``mapped_source`` do not use the group, and a group of one is the same
+    the bytes. The ranks must be on one node or share the file system of the files.
+
+    - Storages on an accelerator: a rank reads chunks of ``dp_chunk_bytes`` and gets the rest from the others in an
+      all-gather per N chunks, on the accelerator if the group has a backend for it (NCCL), which takes
+      ``(N + 1) * dp_chunk_bytes`` more of its memory while it reads. With gloo, which moves about 1 GiB/s within a node,
+      it is slower than reading the whole file.
+    - Storages on the host: a rank reads its part of the file straight into memory that all of them share (see
+      ``dp_host``), and then copies all of it to its storages, with ``dp_copy_threads`` threads (default: its share of
+      the CPUs, at most 16). The group only says when the parts are there. All of its ranks must be on one node, in one
+      container, or ``read`` raises. The node needs memory for one more copy of what is loaded until ``read`` returns.
+    - Storages on the host with ``dp_host_shared``: they are not copied. The storages of a rank are a copy-on-write mapping
+      of the shared memory, of which there is one copy on the node. They behave as private memory: a write is not seen by
+      the other ranks, and gives the rank a copy of the 4 KiB page. But they cannot be resized (``resize_`` raises), storages
+      of overlapping ranges overlap, the first access to a page is a page fault, writing to all of them (or pinning them)
+      costs the copy that was saved, and more memory than without ``dp_host_shared``: the shared memory is freed as a whole,
+      once no rank has a storage of the load left.
+
+    ``read_ranges``, ``read_tensors`` and ``mapped_source`` do not use the group, and a group of one is the same
     as None.
 
     Reads are O_DIRECT into private memory, as with DeepNVMe's page-locked buffers, so the process must not ``fork()``
@@ -191,10 +213,16 @@ class FastFileReader:
                  direct_min_bytes=DIRECT_MIN_BYTES,
                  direct_par=DIRECT_PAR,
                  dp_group=None,
-                 dp_chunk_bytes=DP_CHUNK_BYTES):
+                 dp_chunk_bytes=DP_CHUNK_BYTES,
+                 dp_host_shared=False,
+                 dp_copy_threads=None):
         if dp_chunk_bytes < 1:
             raise ValueError(f"dp_chunk_bytes={dp_chunk_bytes} must be positive")
+        if dp_copy_threads is not None and dp_copy_threads < 1:
+            raise ValueError(f"dp_copy_threads={dp_copy_threads} must be positive")
         self.dp, self.dp_chunk_bytes = DPGroup.of(dp_group), dp_chunk_bytes
+        self.dp_host_shared, self.dp_copy_threads = dp_host_shared, dp_copy_threads
+        self.dp_phases = {}  # seconds of the parts of the last load to the host with dp_group
         self.par = par
         self.direct_min_bytes, self.direct_par = direct_min_bytes, direct_par
         self.dhandles = None  # two handles for the direct reads of a batch, made by the first one
@@ -511,12 +539,67 @@ class FastFileReader:
         if windows:
             self._fill_windows(path, windows)
 
-    def _fill_dp(self, path, size, items):
-        """``_fill`` with the ranks of the group: every round of the exchange is one or more windows of its own, so that
+    def _fill_dp(self, path, size, items, image=None):
+        """``_fill`` with the ranks of the group. ``image``: where the host storages are, if they are to be mapped."""
+        items = sorted(items, key=lambda it: it[0])
+        with self.dp.step(f"preparing to read {path}") as step:
+            ranges = [(off, nbytes, storage.device.type) for off, nbytes, storage in items]
+            step.value = size, hashlib.sha256(repr(ranges).encode()).hexdigest()
+        require_same(step.values, f"file, ranges or devices to read from {path}")
+        host = [it for it in items if it[2].device.type == "cpu"]
+        if host:
+            self._fill_host(path, size, host, image)
+        if len(host) < len(items):
+            self._fill_exchange(path, size, [it for it in items if it[2].device.type != "cpu"])
+
+    def _fill_host(self, path, size, items, image):
+        """Each rank reads its part of the file into memory that all of them share, and then copies the bytes to its
+        storages, or maps them there (``image``)."""
+        dp, shared, phases, unit = self.dp, None, {}, BLOCK * self.direct_par
+        before = self.stat["bytes"]
+        start = time.monotonic()
+        try:
+            with dp.step(f"allocating shared memory to load {path}") as step:
+                spans = spans_of([(off, nbytes) for off, nbytes, _ in items])
+                bounds = split(spans, dp.size)
+                shared = SharedBytes(bounds, dp.rank, unit)
+                step.value = node_id(), shared.name()
+            nodes, names = zip(*step.values)
+            if len(set(nodes)) > 1:
+                raise DPGroupError(f"the ranks of dp_group must be on one node to load to the host, but they are on "
+                                   f"{', '.join(sorted({host for host, _ in nodes}))}: load to an accelerator, or use "
+                                   "a group per node")
+            phases["allocate"] = time.monotonic() - start
+            with dp.step(f"reading {path}"):
+                shared.open(names)
+                self._fill_direct(path, shared.reads(spans, size, unit))
+                shared.whole = None
+                phases["read"] = time.monotonic() - start - phases["allocate"]
+            # What this rank read of the items, without the bytes between them
+            lo, hi = bounds[dp.rank:dp.rank + 2]
+            self.stat["bytes"] = before + sum(max(0, min(off + n, hi) - max(off, lo)) for off, n, _ in items)
+            read = time.monotonic()
+            phases["wait"] = read - start - phases["allocate"] - phases["read"]
+            with dp.step(f"copying {path} from shared memory"):
+                if image is None:
+                    shared.copy(items, self.dp_copy_threads or copy_threads(dp.size))
+                else:
+                    shared.map_into(image)
+                shared.close_others()
+                phases["copy" if image is None else "map"] = time.monotonic() - read
+            copied = time.monotonic()
+        finally:
+            if shared is not None:
+                shared.close()
+        phases["free"] = time.monotonic() - copied
+        self.dp_phases = phases
+
+    def _fill_exchange(self, path, size, items):
+        """The ranks send each other what they read, for storages on an accelerator: every round of the exchange is one or more windows of its own, so that
         with two windows a rank reads its chunk of the next round while this one is exchanged."""
         dp = self.dp
         with dp.step(f"preparing to read {path}") as step:
-            exchange = DPExchange(dp, sorted(items, key=lambda it: it[0]), self.dp_chunk_bytes)
+            exchange = DPExchange(dp, items, self.dp_chunk_bytes)
             windows, last = [], []
             for k in range(len(exchange.rounds)):
                 mine = self._pack(exchange.own(k)) or [[]]  # a rank with nothing to read still joins the round
