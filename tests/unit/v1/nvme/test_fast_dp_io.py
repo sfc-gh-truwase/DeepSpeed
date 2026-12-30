@@ -7,6 +7,7 @@ writes, and load a file together, with the same result on every rank as a load o
 import gc
 import os
 import pathlib
+import resource
 import socket
 import subprocess
 import sys
@@ -475,26 +476,41 @@ class TestDPLoadHost(_GlooTest):
                     del got
                     assert not _shared_memory()
 
+    def test_the_tensors_are_in_memory_when_load_returns(self, face, shared, tmpdir):
+        """Reading all of them takes (nearly) no page faults: the cost of the load is not left for their first use."""
+        _require_aio()
+        obj, path = {"big": _bytes(64 * MIB, 8)}, _shared_path(tmpdir, "ckpt")
+        _reference(face, obj, path)
+        with _reader(face, dist.group.WORLD, dp_host_shared=shared) as reader:
+            got = reader.load(path)["big"]
+            torch.zeros(1 << 20, dtype=torch.uint8).max()  # the first call of a kernel faults in its code and threads
+            before = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
+            got.max()
+            faults = resource.getrusage(resource.RUSAGE_SELF).ru_minflt - before
+        # Unmapped, it would be a fault per 16 pages or so (the kernel maps the pages around a fault of a file)
+        pages = got.numel() // dp_host.BLOCK
+        assert faults < pages // 100, f"{faults} page faults reading {pages} pages"
+
     def test_a_rank_can_write_to_its_tensors(self, face, shared, tmpdir):
         _require_aio()
         rank, obj, path = dist.get_rank(), _states()["many_units"], _shared_path(tmpdir, "ckpt")
         _reference(face, obj, path)
         with _reader(face, dist.group.WORLD, dp_host_shared=shared) as reader:
             got = reader.load(path)
-        _assert_equal({k: got[k] for k in obj}, obj)
-        dist.barrier()
-        for r in range(dist.get_world_size()):
-            if r == rank:
-                got["last"].fill_(r)
-                got["big"][::1000] = r
-            dist.barrier()
-            if r > rank:  # the writes of the later ranks are not seen here
-                assert (got["last"] == rank).all() and (got["big"][::1000] == rank).all()
-        assert torch.equal(got["layer.0.weight"], obj["layer.0.weight"])
+            _assert_equal({k: got[k] for k in obj}, obj)
+            for r in range(dist.get_world_size()):  # one after the other
+                if r == rank:
+                    got["last"].fill_(r)
+                    got["big"][::1000] = r
+                dist.barrier()
+            again = reader.load(path)
+        # Only now, so that a rank that fails does not leave the others in a collective
         want = obj["big"].clone()
         want[::1000] = rank
+        assert (got["last"] == rank).all()
         assert torch.equal(got["big"].view(torch.uint8), want.view(torch.uint8))
-        assert pathlib.Path(path).stat().st_size and torch.equal(reader.load(path)["last"], obj["last"])
+        assert torch.equal(got["layer.0.weight"], obj["layer.0.weight"])
+        _assert_equal({k: again[k] for k in obj}, obj)
 
     def test_resize(self, face, shared, tmpdir):
         """As without the group, unless the memory is shared."""
@@ -545,8 +561,12 @@ class TestDPLoadHost(_GlooTest):
             with pytest.MonkeyPatch.context() as patch:
                 if dist.get_rank() == 1:
                     patch.setattr(socket, "gethostname", lambda: "elsewhere")
-                with pytest.raises(DPGroupError, match="must be on one node.*elsewhere"):
+                error = ""
+                try:  # not pytest.raises, whose failure is no Exception, and hangs the test
                     reader.load(path)
+                except DPGroupError as e:
+                    error = str(e)
+            assert "must be on one node" in error and "elsewhere" in error
             assert not _shared_memory()
             got = reader.load(path)
         _assert_equal({k: got[k] for k in obj}, obj)

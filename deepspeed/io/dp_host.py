@@ -27,11 +27,13 @@ HUGE_PAGE = 2 << 20
 GAP = 1 << 20  # ranges of the file this close together are read as one
 READ_BYTES = 64 << 20  # the size of a read
 COPY_BYTES = 16 << 20  # what a thread copies at a time
+POPULATE_BYTES = 64 << 20  # what a thread maps at a time
 MAX_COPY_THREADS = 16
 _MFD_CLOEXEC = 1
 _MAP_FIXED = 0x10
 _MAP_NORESERVE = 0x4000
 _MAP_FAILED = ctypes.c_void_p(-1).value
+_MADV_POPULATE_READ = 22  # Linux 5.14; not in the mmap module of Python 3.12
 
 
 @functools.lru_cache(maxsize=None)
@@ -41,6 +43,7 @@ def _libc():
     libc.memfd_create.argtypes = [ctypes.c_char_p, ctypes.c_uint]
     libc.mmap.restype = ctypes.c_void_p
     libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     return libc
 
 
@@ -96,6 +99,25 @@ def split(spans, size):
             start, end = next(parts)
         bounds.append(max(bounds[-1], (start + target - before) // unit * unit))
     return bounds + [spans[-1][1]]
+
+
+def populate(address, nbytes, threads):
+    """Maps the pages of ``[address, address + nbytes)`` for reading. Not for writing, which would copy the pages of a
+    copy-on-write mapping, as ``MAP_POPULATE`` does."""
+    start = address // BLOCK * BLOCK
+    end = address + nbytes
+    jobs = [(a, min(POPULATE_BYTES, end - a)) for a in range(start, end, POPULATE_BYTES)]
+
+    def run(job):
+        if _libc().madvise(job[0], job[1], _MADV_POPULATE_READ):
+            raise _os_error("madvise(MADV_POPULATE_READ)")
+
+    if threads > 1 and len(jobs) > 1:
+        with ThreadPoolExecutor(min(threads, len(jobs))) as pool:
+            list(pool.map(run, jobs))
+    else:
+        for job in jobs:
+            run(job)
 
 
 class HostImage:
@@ -219,9 +241,10 @@ class SharedBytes:
             for job in jobs:
                 run(job)
 
-    def map_into(self, image):
+    def map_into(self, image, threads):
         """Maps the memory files at the addresses of the bytes in ``image``, copy-on-write: the ranks share the pages that
-        they only read, and a page that a rank writes to becomes its own."""
+        they only read, and a page that a rank writes to becomes its own. The pages are mapped here, by ``threads``
+        threads, so that the first access to the loaded tensors is not a page fault."""
         for fd, start, end in zip(self.fds, self.bounds, self.bounds[1:]):
             if start < end:
                 address = image.address + start
@@ -229,6 +252,7 @@ class SharedBytes:
                                    mmap.MAP_PRIVATE | _MAP_FIXED | _MAP_NORESERVE, fd, 0)
                 if got == _MAP_FAILED:
                     raise _os_error("mmap of the shared memory")
+        populate(image.address + self.bounds[0], self.bounds[-1] - self.bounds[0], threads)
 
     def close_others(self):
         for rank, fd in enumerate(self.fds):

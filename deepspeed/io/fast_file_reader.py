@@ -194,8 +194,8 @@ class FastFileReader:
     - Storages on the host with ``dp_host_shared``: they are not copied. The storages of a rank are a copy-on-write mapping
       of the shared memory, of which there is one copy on the node. They behave as private memory: a write is not seen by
       the other ranks, and gives the rank a copy of the 4 KiB page. But they cannot be resized (``resize_`` raises), storages
-      of overlapping ranges overlap, the first access to a page is a page fault, writing to all of them (or pinning them)
-      costs the copy that was saved, and more memory than without ``dp_host_shared``: the shared memory is freed as a whole,
+      of overlapping ranges overlap, the pages are mapped by ``read`` (with ``dp_copy_threads`` threads), writing to all
+      of them (or pinning them) costs the copy that was saved, and more memory than without ``dp_host_shared``: the shared memory is freed as a whole,
       once no rank has a storage of the load left.
 
     ``read_ranges``, ``read_tensors`` and ``mapped_source`` do not use the group, and a group of one is the same
@@ -584,7 +584,7 @@ class FastFileReader:
                 if image is None:
                     shared.copy(items, self.dp_copy_threads or copy_threads(dp.size))
                 else:
-                    shared.map_into(image)
+                    shared.map_into(image, self.dp_copy_threads or copy_threads(dp.size))
                 shared.close_others()
                 phases["copy" if image is None else "map"] = time.monotonic() - read
             copied = time.monotonic()
@@ -595,8 +595,9 @@ class FastFileReader:
         self.dp_phases = phases
 
     def _fill_exchange(self, path, size, items):
-        """The ranks send each other what they read, for storages on an accelerator: every round of the exchange is one or more windows of its own, so that
-        with two windows a rank reads its chunk of the next round while this one is exchanged."""
+        """The ranks send each other what they read, for storages on an accelerator: every round of the
+        exchange is one or more windows of its own, so that with two windows a rank reads its chunk of the next round
+        while this one is exchanged."""
         dp = self.dp
         with dp.step(f"preparing to read {path}") as step:
             exchange = DPExchange(dp, items, self.dp_chunk_bytes)

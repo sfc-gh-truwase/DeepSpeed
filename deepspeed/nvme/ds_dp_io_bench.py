@@ -8,16 +8,17 @@ readers:
 - save: the first rank writes the whole file (``one``), or every rank writes 1/N of it (``dp``);
 - load: every rank reads the whole file (``all``), or 1/N of it and gets the rest from the others (``dp``), to the
   accelerator and to the host. On the host the ranks read into shared memory: ``dp`` copies the state from there to memory
-  of each rank, and ``dp-shared`` (``dp_host_shared``) maps it, so that its pages are only mapped when they are used.
+  of each rank, and ``dp-shared`` (``dp_host_shared``) maps it, copy-on-write, before the load returns.
 
 On a node with 8 GPUs, from the root of the repository, with a directory on the local NVMe drives (a RAID-0 of them,
 to use more than one):
 
     PYTHONPATH=. torchrun --standalone --nproc_per_node=8 deepspeed/nvme/ds_dp_io_bench.py --dir /local_nvme/bench \\
-        --size_gib 32 --verify --json dp_io.json
+        --size_gib 32 --phases --verify --json dp_io.json
 
 It needs ``size_gib`` of free memory per GPU twice over (the state and what is loaded), and per rank on the host for the
-loads to it, and once more for the shared memory of ``dp``. The drives need room for two files. On the CPU, add ``--device cpu --size_gib 1``.
+loads to it, and once more for the shared memory of ``dp``. The drives need room for two files.
+On the CPU, add ``--device cpu --size_gib 1``.
 
 The time of a run is that of the slowest rank, from a barrier. A save includes the fsync. Every configuration keeps its
 handles and buffers from run to run, and its first run, which allocates them, is not counted. Not every read is O_DIRECT,
@@ -27,7 +28,7 @@ where ``all`` reads N times that from the drives (fewer if the page cache serves
 ``--phases`` also prints where the time of ``dp`` and ``dp-shared`` loads to the host goes, each phase on its slowest rank
 (so they add up to more than the time of the load): ``allocate`` the shared memory, ``read`` this rank's part, ``wait`` for
 the other ranks' reads, ``copy`` or ``map`` the bytes, ``free`` the shared memory. ``touch`` is not in the time of the load:
-it is what the first access to every page of the loaded state takes after it, which for ``dp-shared`` are page faults."""
+it is what the first access to every page of the loaded state takes after it, which should be no page faults."""
 
 import argparse
 import functools
