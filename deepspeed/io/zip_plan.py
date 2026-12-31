@@ -29,6 +29,7 @@ import zlib
 
 import numpy as np
 import torch
+import torch.utils._pytree as pytree
 
 from deepspeed.accelerator import get_accelerator
 
@@ -366,7 +367,7 @@ class Plan:
         with contextlib.ExitStack() as stack:
             skip_data = functools.partial(stack.enter_context, torch.serialization.skip_data())
             torch.save(obj, sink, pickle_module=_recording_pickle(found, skip_data))
-        self.storages, self.shared = found, False
+        self.obj, self.storages, self.shared = obj, found, False
         self._lay_out(sink, central_directory(sink, sink.end))
 
     def _lay_out(self, sink, entries):
@@ -492,6 +493,19 @@ class Plan:
         for run in self.sink.runs:
             exact.update(run)
         return same.hexdigest(), exact.hexdigest()
+
+    def views(self, record):
+        """``[(name, start, end)]``: the tensors in the object that are views of the storage of ``record``, and the bytes
+        of it that they span. Only those that dicts, lists and tuples lead to; if there are none, the record itself."""
+        out = []
+        for path, x in pytree.tree_flatten_with_path(self.obj)[0]:
+            if not isinstance(x, torch.Tensor) or x.layout != torch.strided or x.numel() == 0:
+                continue
+            if x.untyped_storage()._cdata == record.storage._cdata:
+                start = x.storage_offset() * x.element_size()
+                last = sum((n - 1) * stride for n, stride in zip(x.shape, x.stride()))
+                out.append((pytree.keystr(path), start, start + (last + 1) * x.element_size()))
+        return out or [(record.name, 0, record.size)]
 
     def structure(self):
         """Everything of the file but the tensor data, for ``adopt`` on the other ranks."""

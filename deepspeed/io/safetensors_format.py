@@ -249,6 +249,9 @@ class Plan:
         digest = hashlib.sha256(self.head).hexdigest()
         return digest, digest
 
+    def views(self, record):
+        return [(record.name, 0, record.size)]
+
     def share(self):
         pass
 

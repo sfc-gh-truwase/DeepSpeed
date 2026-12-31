@@ -5,7 +5,8 @@
 """Saves and loads of replicated state by the ranks of one node, with and without the ``dp_group`` of the fast writers and
 readers:
 
-- save: the first rank writes the whole file (``one``), or every rank writes 1/N of it (``dp``);
+- save: the first rank writes the whole file (``one``), or every rank writes 1/N of it (``dp``), after a comparison of the
+  values of the tensors across the ranks with ``--verify_values`` (``dp-verify``, the ``dp_verify`` of the writers);
 - load: every rank reads the whole file (``all``), or 1/N of it and gets the rest from the others (``dp``), to the
   accelerator and to the host. On the host the ranks read into shared memory: ``dp`` copies the state from there to memory
   of each rank, and ``dp-shared`` (``dp_host_shared``) maps it, copy-on-write, before the load returns.
@@ -61,6 +62,7 @@ def parse_args():
     parser.add_argument("--copy_threads", type=int, help="threads of a rank for the copy of dp loads to the host")
     parser.add_argument("--phases", action="store_true", help="print the phases of dp loads to the host")
     parser.add_argument("--verify", action="store_true", help="compare the files, and what is loaded with the state")
+    parser.add_argument("--verify_values", action="store_true", help="also time saves with dp_verify")
     parser.add_argument("--json", help="also write the results to this file")
     args = parser.parse_args()
     args.dest = args.dest or list(dict.fromkeys([args.device, "cpu"]))
@@ -180,10 +182,14 @@ def main():
         print(f"{ranks} ranks, {args.size_gib} GiB in {len(state)} tensors on {args.device}, {args.dir}", flush=True)
     for face in args.formats:
         paths = {how: os.path.join(args.dir, f"dp_io_bench.{how}.{face}") for how in ("one", "dp")}
+        if args.verify_values:
+            paths["dp-verify"] = paths["dp"]
         try:
             for how, path in paths.items():
-                writes = how == "dp" or rank == 0
-                writer = WRITERS[face](dp_group=group if how == "dp" else None, **handle)
+                writes = how != "one" or rank == 0
+                writer = WRITERS[face](dp_group=None if how == "one" else group,
+                                       dp_verify=how == "dp-verify",
+                                       **handle)
                 save = functools.partial(writer.save, state, path) if writes else lambda: None
                 seconds = []
                 for _ in range(args.runs + 1):
@@ -194,7 +200,7 @@ def main():
                 nbytes = os.path.getsize(path)
                 report("save", face, how, None, seconds, nbytes)
             if args.verify:
-                check(rank != 0 or same_files(*paths.values()), f"{face}: the files differ", device)
+                check(rank != 0 or same_files(paths["one"], paths["dp"]), f"{face}: the files differ", device)
             for dest in args.dest:
                 for how in ("all", "dp", "dp-shared") if dest == "cpu" else ("all", "dp"):
                     reader = READERS[face](dp_group=None if how == "all" else group,
@@ -235,6 +241,11 @@ def main():
                     print(
                         f"{op} {r['format']:5} {r['dest'] or '-':4}: {r['how']} is {other['median_s'] / r['median_s']:.2f}x "
                         f"as fast as {base}")
+        if args.verify_values:
+            saves = {(r["format"], r["how"]): r["median_s"] for r in results if r["op"] == "save"}
+            for face in args.formats:
+                off, on = saves[face, "dp"], saves[face, "dp-verify"]
+                print(f"save {face:5}: dp_verify adds {on - off:.3f} s ({(on / off - 1) * 100:+.0f}%) to {off:.3f} s")
         if args.verify:
             print("verified: the files are identical, and every load gives the saved state")
         if args.json:

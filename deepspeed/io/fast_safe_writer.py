@@ -43,6 +43,9 @@ class FastSafeWriter:
             share the file system of the file. The file is written as ``path + ".dp_tmp"`` and renamed when every rank
             has synced its part, and an error on one rank raises on all of them (see ``FastFileWriter``). Every rank
             has a buffer of ``window_bytes``. Default: None, one writer. Keyword-only.
+        dp_verify: With ``dp_group``, compare a digest of every tensor across the ranks before the file is written, and
+            raise on all of them, with the name of the first tensor that differs, if their values are not the same.
+            Without it, ranks with different values write a file that mixes them. Default: False. Keyword-only.
         **kwargs: The handle and buffer to make without ``config``:
 
             - ``par`` (int, default 4): intra-op parallelism of the DeepNVMe handle. Writes are aligned to
@@ -61,11 +64,11 @@ class FastSafeWriter:
         TypeError: ``config`` is given together with ``kwargs``, or a keyword is not one of ``kwargs``.
         ValueError: ``window_bytes`` is too small for ``par``."""
 
-    def __init__(self, *, config=None, num_threads=None, dp_group=None, **kwargs):
+    def __init__(self, *, config=None, num_threads=None, dp_group=None, dp_verify=False, **kwargs):
         if config is not None and kwargs:
             raise TypeError("FastSafeWriter takes either a config or the arguments of its handle and buffer, not both")
         self._num_threads = num_threads if num_threads is not None else _default_num_threads()
-        self._dp_group, self._dp = dp_group, DPGroup.of(dp_group)
+        self._dp_group, self._dp, self._dp_verify = dp_group, DPGroup.of(dp_group), dp_verify
         self._shared = config
         self._handle = self._window = None
         self._buffer = self._free_buffer = None
@@ -148,7 +151,11 @@ class FastSafeWriter:
         The file is written, synced and closed when this returns."""
         with step(self._dp, "FastSafeWriter.save, before it opened the file,"):
             path, config, plan = self._prepare(tensors, path, metadata)
-        writer = FastFileWriter(file_path=path, config=config, num_threads=self._num_threads, dp_group=self._dp_group)
+        writer = FastFileWriter(file_path=path,
+                                config=config,
+                                num_threads=self._num_threads,
+                                dp_group=self._dp_group,
+                                dp_verify=self._dp_verify)
         try:
             writer._save_plan(plan)
         except BaseException:

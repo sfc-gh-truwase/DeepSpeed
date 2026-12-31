@@ -18,6 +18,7 @@ from deepspeed.utils import logger
 from .constants import *
 from .base_file_writer import BaseFileWriter
 from .dp_group import DPGroup, require_same, shares
+from .dp_verify import require_same_tensors
 from .single_io_buffer import Single_IO_Buffer
 from .double_io_buffer import Double_IO_Buffer
 
@@ -132,13 +133,17 @@ class FastFileWriter(BaseFileWriter):
       tensors on an accelerator (torch pickles ``cuda:0`` on one rank and ``cuda:1`` on another: use ``save``), nor in the
       legacy format (it names storages by their address). ``close`` raises if their small writes differ.
     - What the ranks save is compared, except for the bytes of the tensors: a rank whose tensors have other values goes
-      unnoticed, and its share of the file has its values."""
+      unnoticed, and its share of the file has its values, unless ``dp_verify`` is True. Then every rank also computes
+      a digest of all of its tensors, on their device, before anything is written, and a ``save`` raises
+      ``DPGroupError`` on every rank, with the name of the first tensor that differs, if the digests do
+      (``dp_verify.py`` says what they can miss). It takes the time to read all of the tensors once on every rank. Of a
+      stream, all bytes are then compared, in ``close``."""
 
-    def __init__(self, file_path, config, num_threads=None, dp_group=None):
+    def __init__(self, file_path, config, num_threads=None, dp_group=None, dp_verify=False):
         super(FastFileWriter, self).__init__(file_path)
         self._path = self._file_path  # what is open
         self._construction_failed = dp_group is not None  # until it is constructed
-        self._dp = DPGroup.of(dp_group)
+        self._dp, self._dp_verify = DPGroup.of(dp_group), dp_verify
         if self._dp is not None:
             self._construct_dp(config, num_threads)
             self._construction_failed = False
@@ -366,7 +371,7 @@ class FastFileWriter(BaseFileWriter):
         self._aio_fd = INVALID_FD
         self._dp_failed = False  # raised on every rank: there is nothing more to do together
         self._dp_error = None  # an error of this rank that the others do not know of yet
-        self._dp_crc = 0  # of the small writes of a stream
+        self._dp_crc = 0  # of the small writes of a stream, or of all with dp_verify
         self._dp_filled = self._dp_slot = 0  # bytes in the current buffer of a stream, and which one it is
         self._dp_writing = False  # the other buffer (the only one, without double_buffer) is being written
         try:
@@ -437,6 +442,8 @@ class FastFileWriter(BaseFileWriter):
                 with dp.step(f"laying out {path}") as step:
                     step.value = plan.structure() if dp.rank == 0 else None
                 structure = step.values[0]
+            if self._dp_verify:
+                require_same_tensors(dp, plan, path, self._num_threads)
             with dp.step(f"laying out {path}"):
                 if structure is not None and dp.rank != 0:
                     plan.adopt(structure)
@@ -471,7 +478,7 @@ class FastFileWriter(BaseFileWriter):
             if stripe == 0:
                 raise ValueError(f"the page-locked buffers of dp_group are too small for alignments {self._dp_aligns}")
             view = memoryview(buffer).cast("B")
-            if len(view) < _DP_CHECKED_WRITE_BYTES:
+            if self._dp_verify or len(view) < _DP_CHECKED_WRITE_BYTES:
                 self._dp_crc = zlib.crc32(view, self._dp_crc)
             done = 0
             while done < len(view):

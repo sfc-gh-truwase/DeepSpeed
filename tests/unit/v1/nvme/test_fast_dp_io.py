@@ -4,6 +4,7 @@
 # DeepSpeed Team
 """The ``dp_group`` of the fast writers and readers: the ranks of a group write one file together, the same as one writer
 writes, and load a file together, with the same result on every rank as a load on its own. On the CPU, with gloo."""
+import contextlib
 import gc
 import os
 import pathlib
@@ -22,7 +23,8 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.io import (FastFileReader, FastFileWriter, FastFileWriterConfig, FastSafeReader, FastSafeWriter,
                           FastTorchReader, FastTorchWriter)
 from deepspeed.io import dp_group as dp_module
-from deepspeed.io import dp_host, fast_file_reader, fast_file_writer, fast_safe_writer, fast_torch_writer, zip_plan
+from deepspeed.io import (dp_host, dp_verify, fast_file_reader, fast_file_writer, fast_safe_writer, fast_torch_writer,
+                          safetensors_format, zip_plan)
 from deepspeed.io.constants import AIO_WRITE_BYTES_KEY, SLOW_WRITE_BYTES_KEY
 from deepspeed.io.dp_group import DPExchange, DPGroupError, shares
 from deepspeed.io.dp_host import SharedBytes, spans_of, split
@@ -282,7 +284,85 @@ class TestDPSave(_GlooTest):
                 _check_save(face, _states()["many_units"], tmpdir)
 
 
+@pytest.fixture(params=["host", "device"])
+def digest(request):
+    return request.param
+
+
+@contextlib.contextmanager
+def _digested_on(where):
+    """With "device", the tensors, which are on the CPU, are digested the way those on an accelerator are."""
+    with pytest.MonkeyPatch.context() as patch:
+        if where == "device":
+            for module in (zip_plan, safetensors_format):
+                memory = module.Record.memory
+                patch.setattr(module.Record, "memory", lambda self, memory=memory: torch.from_numpy(memory(self)))
+        yield patch
+
+
+@pytest.mark.parametrize("face", ["torch", "safe"])
+class TestDPVerify(_GlooTest):
+    """``dp_verify``: ranks whose tensors do not have the same values do not save."""
+
+    def _check_drift(self, face, tmpdir):
+        """One byte differs on the last rank, in a tensor that the first rank writes."""
+        rank, last = dist.get_rank(), dist.get_world_size() - 1
+        obj = {name: _bytes(2 * MIB, i) for i, name in enumerate("abcd")}
+        drifted = {name: t.clone() for name, t in obj.items()}
+        if rank == last:
+            drifted["a"][MIB // 3] ^= 1
+        path = _shared_path(tmpdir, "ckpt")
+        for old in (None, _reference(face, {"old": _bytes(100, 1)}, path + ".old")):
+            if old is not None and rank == 0:
+                pathlib.Path(path).write_bytes(old)
+            dist.barrier()
+            with pytest.raises(DPGroupError, match=rf"\ba\b.* is different on rank {last} than on rank 0"):
+                _save(face, drifted, path, dist.group.WORLD, dp_verify=True)
+            dist.barrier()
+            assert not os.path.exists(path + fast_file_writer.DP_TMP_SUFFIX)
+            assert (pathlib.Path(path).read_bytes() if os.path.exists(path) else None) == old
+        _check_save(face, obj, tmpdir, dp_verify=True)  # the group still works
+
+    def test_equal_replicas_write_the_file_of_one_writer(self, face, digest, tmpdir):
+        _require_aio()
+        with _digested_on(digest):
+            for name, obj in _states().items():
+                _check_save(face, obj, tmpdir, name, dp_verify=True)
+
+    def test_a_value_that_differs_on_one_rank_raises_on_all(self, face, digest, tmpdir):
+        _require_aio()
+        with _digested_on(digest):
+            self._check_drift(face, tmpdir)
+
+    def test_negative_control(self, face, tmpdir):
+        _require_aio()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(fast_file_writer, "require_same_tensors", lambda *args: None)
+            with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+                self._check_drift(face, tmpdir)
+
+    def test_an_error_on_one_rank_raises_on_all(self, face, tmpdir):
+        _require_aio()
+        path = _shared_path(tmpdir, "ckpt")
+        with pytest.MonkeyPatch.context() as patch:
+            if dist.get_rank() == 1:
+                patch.setattr(dp_verify, "digests", _fail)
+            _raises_everywhere(lambda: _save(face, {"a": _bytes(5000, 1)}, path, dist.group.WORLD, dp_verify=True),
+                               OSError)
+        dist.barrier()
+        assert not os.path.exists(path) and not os.path.exists(path + fast_file_writer.DP_TMP_SUFFIX)
+
+
 class TestDPSaveTorch(_GlooTest):
+
+    def test_verify_names_the_tensor_of_a_shared_storage(self, tmpdir):
+        """The parameters of a model under ZeRO are views of one flat buffer."""
+        _require_aio()
+        path, flat = _shared_path(tmpdir, "ckpt"), _bytes(MIB, 1).view(torch.float32)
+        flat[-1] = dist.get_rank()
+        obj = {"module": {"l.weight": flat[:1000].view(10, 100), "l.bias": flat[1000:]}, "step": 7}
+        with pytest.raises(DPGroupError, match=r"\['module'\]\['l.bias'\] is different"):
+            _save("torch", obj, path, dist.group.WORLD, dp_verify=True)
 
     def test_the_devices_of_the_first_rank_are_saved(self, tmpdir):
         """The pickles of tensors on cuda:9, cuda:10, ... differ, also in length."""
@@ -382,6 +462,16 @@ class TestDPStream(_GlooTest):
                 writer.close()
             dist.barrier()
             assert not os.path.exists(path)
+
+    def test_large_writes_that_differ_raise_with_verify(self, tmpdir):
+        _require_aio()
+        config, path = self._config(64 << 10), _shared_path(tmpdir, "stream")
+        writer = FastFileWriter(path, config, dp_group=dist.group.WORLD, dp_verify=True)
+        writer.write(bytes(2 * MIB) + bytes([dist.get_rank()]))
+        with pytest.raises(DPGroupError, match="do not have the same bytes"):
+            writer.close()
+        dist.barrier()
+        assert not os.path.exists(path)
 
 
 @pytest.mark.parametrize("face", ["torch", "safe"])
@@ -677,6 +767,33 @@ class TestDPGroups(_GlooTest):
             _assert_equal(one.load(path), obj)
         with pytest.raises(ValueError, match="not in dp_group"):
             _save(face, obj, path, groups[1 - rank % 2])
+
+
+@pytest.mark.parametrize("as_array", [torch.Tensor.numpy, lambda t: t], ids=["host", "device"])
+def test_a_digest_changes_with_the_bytes_and_their_order(as_array, monkeypatch):
+    monkeypatch.setattr(dp_verify, "DEVICE_CHUNK_BYTES", 4096)
+    monkeypatch.setattr(dp_verify, "HOST_PIECE_BYTES", 5000)
+
+    def digest(t):
+        return dp_verify.digests([as_array(t)], num_threads=2)[0]
+
+    base = _bytes(3 * 4096 + 5, 1)
+    seen = [digest(base)]
+    for at in (0, 7, 4095, 4096, 9999, len(base) - 1):  # in the first and the last chunk, and around their ends
+        for bit in (0, 7):
+            changed = base.clone()
+            changed[at] ^= 1 << bit
+            seen.append(digest(changed))
+    values = base[:3 * 4096].clone().view(torch.float32)
+    values[10], values[11], values[2000] = 1.5, -1.5, -1.5  # they differ in the sign bit only
+    seen.append(digest(values.view(torch.uint8)))
+    for other in (11, 2000):
+        swapped = values.clone()
+        swapped[10], swapped[other] = values[other], values[10]
+        seen.append(digest(swapped.view(torch.uint8)))
+    assert len(set(seen)) == len(seen)
+    # The same bytes give the same digest wherever they are in memory
+    assert digest(torch.cat([base[:3], base])[3:]) == seen[0]
 
 
 def test_shares_cover_the_file_in_order():
