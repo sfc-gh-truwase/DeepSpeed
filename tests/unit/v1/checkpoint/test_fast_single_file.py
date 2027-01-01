@@ -3,7 +3,7 @@
 
 # DeepSpeed Team
 """``"data_parallel": "single_file"`` of the FAST checkpoint writer: the ranks that hold the same state save and load its file
-together. On the CPU, with gloo."""
+together. Without an accelerator, on the CPU with gloo."""
 import contextlib
 import os
 import pathlib
@@ -153,8 +153,7 @@ def _fail(*args, **kwargs):
     raise OSError("injected")
 
 
-class _GlooTest(DistributedTest):
-    backend = "gloo"
+class _SingleFileTest(DistributedTest):
     requires_cuda_env = False
     world_size = [2, 4]
 
@@ -171,7 +170,7 @@ class _GlooTest(DistributedTest):
             super().run(**kwargs)
 
 
-class TestEngine(_GlooTest):
+class TestEngine(_SingleFileTest):
     """Through ``save_checkpoint`` and ``load_checkpoint``."""
 
     @pytest.mark.parametrize("stage", [0, 2])
@@ -185,7 +184,7 @@ class TestEngine(_GlooTest):
         fresh = _engine(_config(stage))
         assert fresh.load_checkpoint(str(save_dir), tag=TAG)[0] is not None
         _assert_same_state(fresh, engine)
-        saved = torch.load(save_dir / TAG / MODEL_STATES, weights_only=False)["module"]
+        saved = torch.load(save_dir / TAG / MODEL_STATES, map_location=engine.device, weights_only=False)["module"]
         for name, t in engine.module.state_dict().items():
             assert torch.equal(saved[name], t), name
 
@@ -225,7 +224,7 @@ class TestEngine(_GlooTest):
             assert os.path.exists(save_dir / TAG / MODEL_STATES) == (not verify)
 
 
-class TestMoE(_GlooTest):
+class TestMoE(_SingleFileTest):
     world_size = 4
 
     def test_expert_files(self, tmpdir):
@@ -255,7 +254,7 @@ class TestMoE(_GlooTest):
         assert files == _files_of_one_writer(engine, save_dir.with_name("moe.one"))
 
 
-class TestPipeline(_GlooTest):
+class TestPipeline(_SingleFileTest):
     world_size = 4
 
     def test_a_partitioned_optimizer_in_the_model_states(self, tmpdir):
@@ -277,7 +276,7 @@ class TestPipeline(_GlooTest):
             assert torch.equal(t, want[name]), name
 
 
-class TestNodes(_GlooTest):
+class TestNodes(_SingleFileTest):
     """The checkpoint engine on its own, with the ranks on two nodes: a node is what has a host name."""
     world_size = 4
 
