@@ -737,6 +737,9 @@ class TestDPLoadHostTorch(_GlooTest):
 
 @pytest.mark.parametrize("face", ["torch", "safe"])
 class TestDPGroups(_GlooTest):
+    # With gloo on a machine with GPUs, which DeepSpeed binds to the process group, new_group raises in the other ranks
+    backend = DistributedTest.backend
+    reuse_dist_env = False
     world_size = 4
 
     def test_a_group_of_one_is_no_group(self, face, tmpdir):
