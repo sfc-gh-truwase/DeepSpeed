@@ -5,11 +5,13 @@
 """Saves and loads of replicated state by the ranks of one node, with and without the ``dp_group`` of the fast writers and
 readers:
 
-- save: the first rank writes the whole file (``one``), or every rank writes 1/N of it (``dp``), after a comparison of the
+- save: the first rank writes the whole file (``one``), or every rank writes a part of it (``dp``), after a comparison of the
   values of the tensors across the ranks with ``--verify_values`` (``dp-verify``, the ``dp_verify`` of the writers);
 - load: every rank reads the whole file (``all``), or 1/N of it and gets the rest from the others (``dp``), to the
   accelerator and to the host. On the host the ranks read into shared memory: ``dp`` copies the state from there to memory
-  of each rank, and ``dp-shared`` (``dp_host_shared``) maps it, copy-on-write, before the load returns.
+  of each rank, and ``dp-shared`` (``dp_host_shared``) maps it, copy-on-write, before the load returns. ``dp`` and
+  ``dp-shared`` read the parts that the ranks saved, and ``all`` the file of one writer; ``all-parts`` and ``dp-one`` read
+  the other of the two. With ``--readers``, the first ranks alone also load the parts (``dp``, with fewer ``ranks``).
 
 On a node with 8 GPUs, from the root of the repository, with a directory on the local NVMe drives (a RAID-0 of them,
 to use more than one):
@@ -23,8 +25,8 @@ On the CPU, add ``--device cpu --size_gib 1``.
 
 The time of a run is that of the slowest rank, from a barrier. A save includes the fsync. Every configuration keeps its
 handles and buffers from run to run, and its first run, which allocates them, is not counted. Not every read is O_DIRECT,
-so the page cache of the file is dropped before every load. GiB/s is the size of the file over the time, for loads too,
-where ``all`` reads N times that from the drives (fewer if the page cache serves some ranks).
+so the page cache of the files is dropped before every load. GiB/s is the size of the file, or of its parts together, over
+the time, for loads too, where ``all`` reads N times that from the drives (fewer if the page cache serves some ranks).
 
 ``--phases`` also prints where the time of ``dp`` and ``dp-shared`` loads to the host goes, each phase on its slowest rank
 (so they add up to more than the time of the load): ``allocate`` the shared memory, ``read`` this rank's part, ``wait`` for
@@ -33,6 +35,7 @@ it is what the first access to every page of the loaded state takes after it, wh
 
 import argparse
 import functools
+import glob
 import json
 import os
 import statistics
@@ -42,6 +45,7 @@ import torch
 import torch.distributed as dist
 
 from deepspeed.io import FastSafeReader, FastSafeWriter, FastTorchReader, FastTorchWriter
+from deepspeed.io.parts import LogicalFile
 
 GIB = 1 << 30
 WRITERS = {"torch": FastTorchWriter, "safe": FastSafeWriter}
@@ -60,6 +64,7 @@ def parse_args():
     parser.add_argument("--window_mib", type=int, default=512, help="pinned memory of each writer and reader")
     parser.add_argument("--chunk_mib", type=int, default=32, help="what a rank reads between two exchanges")
     parser.add_argument("--copy_threads", type=int, help="threads of a rank for the copy of dp loads to the host")
+    parser.add_argument("--readers", type=int, nargs="+", default=[], help="also load the parts with this many ranks")
     parser.add_argument("--phases", action="store_true", help="print the phases of dp loads to the host")
     parser.add_argument("--verify", action="store_true", help="compare the files, and what is loaded with the state")
     parser.add_argument("--verify_values", action="store_true", help="also time saves with dp_verify")
@@ -100,21 +105,27 @@ def timed(call, device):
 
 
 def drop_cache(path):
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    finally:
-        os.close(fd)
+    for file, _ in LogicalFile(path).files:
+        fd = os.open(file, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+
+
+def remove(path):
+    """Removes the file ``path`` and its parts."""
+    for name in glob.glob(glob.escape(path) + "*"):
+        os.unlink(name)
 
 
 def same_files(a, b):
-    with open(a, "rb") as f, open(b, "rb") as g:
-        while True:
-            x, y = f.read(64 << 20), g.read(64 << 20)
-            if x != y:
-                return False
-            if not x:
-                return True
+    """Whether two files hold the same bytes, each in parts or not."""
+    a, b, piece = LogicalFile(a), LogicalFile(b), 64 << 20
+    with a.opened() as read_a, b.opened() as read_b:
+        return a.size == b.size and all(
+            read_a(at, min(piece, a.size - at)) == read_b(at, min(piece, a.size - at))
+            for at in range(0, a.size, piece))
 
 
 def touch(state):
@@ -147,6 +158,7 @@ def main():
         os.makedirs(args.dir, exist_ok=True)
     dist.barrier()
     state = make_state(args.size_gib * GIB, device)
+    fewer = {n: dist.new_group(list(range(n))) for n in args.readers}
     handle = dict(par=args.par, window_bytes=args.window_mib << 20)
     results = []
 
@@ -156,7 +168,7 @@ def main():
         dist.all_reduce(values, dist.ReduceOp.MAX)
         return {name: statistics.median(column) for name, column in zip(phases[0], values.t().tolist())}
 
-    def report(kind, face, how, dest, seconds, nbytes, phases=None):
+    def report(kind, face, how, dest, seconds, nbytes, phases=None, ranks=ranks):
         median = statistics.median(seconds[1:])
         results.append(
             dict(op=kind,
@@ -172,7 +184,7 @@ def main():
                  phases_s=phases))
         if rank == 0:
             print(
-                f"{kind:4} {face:5} {how:9} {dest or '-':4}  median {median:8.3f} s  {nbytes / GIB / median:8.2f} GiB/s"
+                f"{kind:4} {face:5} {how:9} {dest or '-':4} {ranks:3} ranks  median {median:8.3f} s  {nbytes / GIB / median:8.2f} GiB/s"
                 f"  (runs {', '.join(f'{s:.3f}' for s in seconds[1:])}; first {seconds[0]:.3f})",
                 flush=True)
             if phases:
@@ -193,53 +205,59 @@ def main():
                 save = functools.partial(writer.save, state, path) if writes else lambda: None
                 seconds = []
                 for _ in range(args.runs + 1):
-                    if rank == 0 and os.path.exists(path):
-                        os.unlink(path)  # not timed: freeing the blocks of the old file takes long
+                    if rank == 0:
+                        remove(path)  # not timed: freeing the blocks of the old files takes long
                     seconds.append(timed(save, device)[0])
                 writer.close()
-                nbytes = os.path.getsize(path)
+                nbytes = LogicalFile(path).size
                 report("save", face, how, None, seconds, nbytes)
             if args.verify:
                 check(rank != 0 or same_files(paths["one"], paths["dp"]), f"{face}: the files differ", device)
             for dest in args.dest:
-                for how in ("all", "dp", "dp-shared") if dest == "cpu" else ("all", "dp"):
-                    reader = READERS[face](dp_group=None if how == "all" else group,
+                loads = [("all", "one", None, ranks), ("all-parts", "dp", None, ranks),
+                         ("dp-one", "one", group, ranks), ("dp", "dp", group, ranks)]
+                if dest == "cpu":
+                    loads.append(("dp-shared", "dp", group, ranks))
+                loads += [("dp", "dp", few, n) for n, few in fewer.items()]
+                for how, source, readers, n in loads:
+                    path, reads = paths[source], rank < n
+                    reader = READERS[face](dp_group=readers if reads else None,
                                            dp_chunk_bytes=args.chunk_mib << 20,
                                            dp_host_shared=how == "dp-shared",
                                            dp_copy_threads=args.copy_threads,
                                            **handle)
                     target = str(device) if dest == "cuda" else "cpu"
+                    load = functools.partial(reader.load, path, target) if reads else lambda: None
                     seconds, phases = [], []
                     for _ in range(args.runs + 1):
                         loaded = None  # freed before the next load is timed
                         if rank == 0:  # not all reads are O_DIRECT: start every load from the drives
-                            drop_cache(paths["dp"])
-                        second, loaded = timed(functools.partial(reader.load, paths["dp"], target), device)
+                            drop_cache(path)
+                        second, loaded = timed(load, device)
                         seconds.append(second)
-                        if args.phases and dest == "cpu" and how != "all":
+                        if args.phases and dest == "cpu" and readers is group:
                             start = time.perf_counter()
                             touch(loaded)
                             phases.append({**reader._reader.dp_phases, "touch": time.perf_counter() - start})
                     if args.verify:
-                        ok = loaded.keys() == state.keys() and all(
+                        ok = not reads or loaded.keys() == state.keys() and all(
                             torch.equal(bytes_of(t.to(device)), bytes_of(state[name])) for name, t in loaded.items())
-                        check(ok, f"{face}: a load to {dest} ({how}) differs from the state", device)
+                        check(ok, f"{face}: a load to {dest} ({how}, {n} ranks) differs from the state", device)
                     reader.close()
-                    report("load", face, how, dest, seconds, nbytes, slowest(phases) if phases else None)
+                    report("load", face, how, dest, seconds, nbytes, slowest(phases) if phases else None, n)
         finally:
             if rank == 0:
                 for path in paths.values():
-                    if os.path.exists(path):
-                        os.unlink(path)
+                    remove(path)
     if rank == 0:
         for op, base in (("save", "one"), ("load", "all")):
             for r in results:
-                if r["op"] == op and r["how"].startswith("dp"):
+                if r["op"] == op and r["how"] != base:
                     other = next(
                         b for b in results
                         if b["op"] == op and b["how"] == base and (b["format"], b["dest"]) == (r["format"], r["dest"]))
                     print(
-                        f"{op} {r['format']:5} {r['dest'] or '-':4}: {r['how']} is {other['median_s'] / r['median_s']:.2f}x "
+                        f"{op} {r['format']:5} {r['dest'] or '-':4}: {r['how']} ({r['ranks']} ranks) is {other['median_s'] / r['median_s']:.2f}x "
                         f"as fast as {base}")
         if args.verify_values:
             saves = {(r["format"], r["how"]): r["median_s"] for r in results if r["op"] == "save"}
