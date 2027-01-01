@@ -2098,7 +2098,7 @@ class DeepSpeedEngine(Module):
         rank = self.local_rank if self.use_node_local_storage() else dp_rank
 
         # Determine if this data parallel process needs to store the model checkpoint
-        if self.checkpoint_engine.is_data_parallel_writer(rank) \
+        if self._model_states_checkpoint_engine().is_data_parallel_writer(rank) \
             or (self.zero_optimization_partition_weights() and self.is_first_weights_partition_group()):
             self.save_non_zero_checkpoint = True
 
@@ -2108,6 +2108,15 @@ class DeepSpeedEngine(Module):
             # Only the first parameter parallel process needs to store the
             # optimizer state checkpoints for zero
             self.save_zero_checkpoint = param_rank == dp_rank
+
+    def _model_states_checkpoint_engine(self):
+        """What saves and loads the model states file: all ranks with the same model parallel rank have its state, but
+        with ZeRO stage 3 each rank has its own. Without ZeRO the file has the optimizer state, of which a
+        BF16_Optimizer (that of pipelines) has only the partition of its rank."""
+        partitioned_optimizer = isinstance(self.optimizer, BF16_Optimizer) and not self.zero_optimization()
+        if self.zero_optimization_partition_weights() or partitioned_optimizer:
+            return self.checkpoint_engine
+        return self.checkpoint_engine.replicated(self.seq_data_parallel_group)
 
     def _scheduler_from_config(self, optimizer):
         scheduler_name = self.scheduler_name()
@@ -4561,16 +4570,18 @@ class DeepSpeedEngine(Module):
                     group_name = module.expert_group_name
                     num_local_experts = module.num_local_experts
                     expp_rank = groups._get_expert_parallel_rank(group_name)
+                    expert_checkpoint_engine = checkpoint_engine.replicated(
+                        groups._get_expert_data_parallel_group(group_name))
                     # loop all local_experts
                     for local_expert_id in range(num_local_experts):
                         global_expert_id = expp_rank * num_local_experts + local_expert_id
-                        expert_state_dict = checkpoint_engine.load(DeepSpeedEngine._get_expert_ckpt_name(
+                        expert_state_dict = expert_checkpoint_engine.load(DeepSpeedEngine._get_expert_ckpt_name(
                             checkpoint_path,
                             moe_layer_id,
                             global_expert_id,
                             tag,
                             checkpoint_mp_rank=checkpoint_mp_rank),
-                                                                   map_location=torch.device('cpu'))
+                                                                          map_location=torch.device('cpu'))
                         # Updating global -> local expert ids
                         moe_str_prefix = '.deepspeed_moe.experts.deepspeed_experts.'
                         for key in list(expert_state_dict.keys()):
@@ -5016,7 +5027,7 @@ class DeepSpeedEngine(Module):
         from deepspeed.runtime.state_dict_factory import SDLoaderFactory
 
         ckpt_list = self._get_all_ckpt_names(load_dir, tag)
-        checkpoint_engine = self.checkpoint_engine
+        checkpoint_engine = self._model_states_checkpoint_engine()
         if self.load_universal_checkpoint() and type(checkpoint_engine) is TorchCheckpointEngine:
             # Universal restore takes the weights from zero/ and reads only metadata from the model-states file,
             # which every rank would otherwise unpickle in full, twice.
@@ -5139,7 +5150,11 @@ class DeepSpeedEngine(Module):
                     expp_rank = groups._get_expert_parallel_rank(largest_group_name)
                     exp_dp_rank = groups._get_expert_data_parallel_rank(largest_group_name)
                     optim_load_path = self._get_optimizer_ckpt_name(load_dir, tag, expp_rank)
-                    optim_checkpoint = self.checkpoint_engine.load(optim_load_path, map_location=torch.device('cpu'))
+                    expert_checkpoint_engine = self.checkpoint_engine
+                    if not folded_autoep_tp:
+                        expert_checkpoint_engine = self.checkpoint_engine.replicated(
+                            groups._get_expert_data_parallel_group(largest_group_name))
+                    optim_checkpoint = expert_checkpoint_engine.load(optim_load_path, map_location=torch.device('cpu'))
                     DeepSpeedEngine._validate_autoep_folding_checkpoint_metadata(
                         optim_checkpoint,
                         folding_spec=folding_spec,
@@ -5589,7 +5604,9 @@ class DeepSpeedEngine(Module):
                 num_local_experts = module.num_local_experts
                 expp_rank = groups._get_expert_parallel_rank(group_name)
                 exp_dp_rank = groups._get_expert_data_parallel_rank(group_name)
-                if not self.checkpoint_engine.is_data_parallel_writer(exp_dp_rank):
+                expert_checkpoint_engine = self.checkpoint_engine.replicated(
+                    groups._get_expert_data_parallel_group(group_name))
+                if not expert_checkpoint_engine.is_data_parallel_writer(exp_dp_rank):
                     moe_layer_id += 1
                     continue
 
@@ -5631,7 +5648,7 @@ class DeepSpeedEngine(Module):
                     saveable_state_dict = expert_state_dict
                     if self.checkpoint_engine.preserves_storage_sharing():
                         saveable_state_dict = clone_tensors_for_torch_save(expert_state_dict)
-                    self.checkpoint_engine.save(saveable_state_dict, moe_save_path)
+                    expert_checkpoint_engine.save(saveable_state_dict, moe_save_path)
                 moe_layer_id += 1
 
             elif _AutoEPMoELayer is not None and isinstance(module, _AutoEPMoELayer):
@@ -5758,7 +5775,11 @@ class DeepSpeedEngine(Module):
         largest_group_name = groups._get_max_expert_size_name()
         expp_rank = groups._get_expert_parallel_rank(largest_group_name)
         exp_dp_rank = groups._get_expert_data_parallel_rank(largest_group_name)
-        is_expert_dp_writer = self.checkpoint_engine.is_data_parallel_writer(exp_dp_rank)
+        expert_checkpoint_engine = self.checkpoint_engine
+        if not found_autoep:  # whose metadata names the rank that saves
+            expert_checkpoint_engine = self.checkpoint_engine.replicated(
+                groups._get_expert_data_parallel_group(largest_group_name))
+        is_expert_dp_writer = expert_checkpoint_engine.is_data_parallel_writer(exp_dp_rank)
         expert_checkpoint_writer = (groups._get_data_parallel_rank() < folding_spec.ep_size
                                     if folded_autoep_tp else is_expert_dp_writer)
 
@@ -5782,7 +5803,7 @@ class DeepSpeedEngine(Module):
                 saveable_state_dict = optimizer_state
                 if self.checkpoint_engine.preserves_storage_sharing():
                     saveable_state_dict = clone_tensors_for_torch_save(optimizer_state)
-                self.checkpoint_engine.save(saveable_state_dict, file_path)
+                expert_checkpoint_engine.save(saveable_state_dict, file_path)
 
         # Load flow uses below saved file for model parameters, RNG and more
         if self.zero_optimization_partition_weights() or groups._get_data_parallel_rank() == 0:
@@ -5899,7 +5920,7 @@ class DeepSpeedEngine(Module):
         log_dist(message=f'Saving model checkpoint: {save_path}', ranks=[0])
 
         if self.save_non_zero_checkpoint:
-            self.checkpoint_engine.save(state_dict=state, path=save_path)
+            self._model_states_checkpoint_engine().save(state_dict=state, path=save_path)
 
     def _get_buffer_names(self):
         buffer_names = []

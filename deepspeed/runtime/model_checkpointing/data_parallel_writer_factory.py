@@ -30,7 +30,7 @@ class DataParallelWriterFactory(object):
         self._ranks_per_resource = max(1, self._uni_parallel_info.global_world_size // self._num_resources)
 
     def create_config(self, zero_stage, has_moe_layers):
-        if zero_stage == ZeroStageEnum.weights:
+        if zero_stage == ZeroStageEnum.weights or self._parallel_unit == CheckpointDataParallel.SINGLE_FILE:
             return self._create_config(1, 0)
 
         if has_moe_layers:

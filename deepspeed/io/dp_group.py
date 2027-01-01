@@ -19,6 +19,8 @@ import torch.distributed as dist
 
 from deepspeed.accelerator import get_accelerator
 
+from .dp_host import node_id
+
 
 class DPGroupError(RuntimeError):
     """The operation failed on another rank of the group, or its ranks do not agree on what to read or write."""
@@ -98,6 +100,15 @@ class DPGroup:
         if name != "cpu" and backends.get(name, "gloo") != "gloo":
             return torch.device(get_accelerator().current_device_name())
         return torch.device("cpu")
+
+
+def node_group(group):
+    """The ranks of ``group`` that are on the node of this rank: ``group`` itself if all are, else a new group. Every rank
+    of ``group`` must call it, but no others."""
+    nodes = [None] * dist.get_world_size(group)
+    dist.all_gather_object(nodes, node_id(), group=group)
+    ranks = [rank for rank, node in zip(dist.get_process_group_ranks(group), nodes) if node == node_id()]
+    return group if len(ranks) == len(nodes) else dist.new_group(ranks, use_local_synchronization=True)
 
 
 def step(dp, what):

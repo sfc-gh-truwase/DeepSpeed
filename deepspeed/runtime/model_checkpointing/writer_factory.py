@@ -5,7 +5,7 @@
 
 import torch
 from deepspeed.ops.op_builder import AsyncIOBuilder, GDSBuilder
-from deepspeed.io import MockFileWriter, PyFileWriter, FastFileWriter, FastFileWriterConfig
+from deepspeed.io import MockFileWriter, PyFileWriter, FastFileWriter, FastFileWriterConfig, FastTorchWriter
 from deepspeed.runtime.swap_tensor.constants import *
 from .constants import *
 from deepspeed.accelerator import get_accelerator
@@ -59,6 +59,14 @@ class CheckpointWriterFactory(object):
             self._writer = FastFileWriter(file_path=file_path, config=config)
 
         return self._writer
+
+    def create_dp_writer(self, dp_group, verify):
+        """A writer for files that all ranks of ``dp_group`` save together, with the handle and the buffer of this
+        factory. Unlike that of ``create_writer`` it is not released: it closes each file itself."""
+        config = FastFileWriterConfig(dnvme_handle=self._dnvme_handle,
+                                      pinned_tensor=self._io_buffer,
+                                      double_buffer=self._io_buffer_double)
+        return FastTorchWriter(config=config, dp_group=dp_group, dp_verify=verify)
 
     def release_writer(self):
         self._writer.close()

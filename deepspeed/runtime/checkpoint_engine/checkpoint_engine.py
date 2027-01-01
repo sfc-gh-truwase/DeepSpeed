@@ -47,6 +47,11 @@ class CheckpointEngine(ABC):
     def is_data_parallel_writer(self, dp_rank):
         return dp_rank == 0
 
+    def replicated(self, dp_group):
+        """What to save and load the files with whose state every rank of ``dp_group`` has. This engine itself (one rank
+        saves them, and each rank loads them on its own), unless it can spread that work over the group."""
+        return self
+
     def is_decoupled(self):
         return False
 

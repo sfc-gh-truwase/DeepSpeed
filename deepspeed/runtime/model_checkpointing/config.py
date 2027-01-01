@@ -48,6 +48,8 @@ def get_checkpoint_writer_config(param_dict):
         get_scalar_param(writer_dict, CHECKPOINT_IO_STATISTICS, CHECKPOINT_IO_STATISTICS_DEFAULT),
         CHECKPOINT_DATA_PARALLEL:
         _make_upper_case(get_scalar_param(writer_dict, CHECKPOINT_DATA_PARALLEL, CHECKPOINT_DATA_PARALLEL_DEFAULT)),
+        CHECKPOINT_DATA_PARALLEL_VERIFY:
+        get_scalar_param(writer_dict, CHECKPOINT_DATA_PARALLEL_VERIFY, CHECKPOINT_DATA_PARALLEL_VERIFY_DEFAULT),
         CHECKPOINT_WRITER_DECOUPLED:
         get_scalar_param(writer_dict, CHECKPOINT_WRITER_DECOUPLED, CHECKPOINT_WRITER_DECOUPLED_DEFAULT),
         CHECKPOINT_IO_MULTIPLIER:
