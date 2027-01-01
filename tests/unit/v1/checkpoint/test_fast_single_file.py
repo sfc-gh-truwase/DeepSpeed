@@ -198,6 +198,7 @@ class TestEngine(_SingleFileTest):
         old = (save_dir / TAG / MODEL_STATES).read_bytes()
         for target, name, call in [(FastFileWriter, "_write_windows",
                                     lambda: other.save_checkpoint(str(save_dir), tag=TAG)),
+                                   (FastFileReader, "__init__", lambda: other.load_checkpoint(str(save_dir), tag=TAG)),
                                    (FastFileReader, "batch", lambda: other.load_checkpoint(str(save_dir), tag=TAG))]:
             with pytest.MonkeyPatch.context() as patch:
                 if dist.get_rank() == last:
@@ -308,6 +309,21 @@ class TestNodes(_SingleFileTest):
                     if rank == 1:
                         broken.setattr(target, name, _fail)
                     _raises_everywhere(call, OSError, own_rank=1)
+
+    def test_only_one_of_the_groups_is_on_two_nodes(self, tmpdir):
+        rank, root = dist.get_rank(), _shared_dir(tmpdir)
+        group = [dist.new_group([0, 1]), dist.new_group([2, 3])][rank // 2]
+        state, path = {"w": torch.full((1_000_001, ), rank // 2, dtype=torch.float32)}, str(root / f"ckpt{rank // 2}")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(socket, "gethostname", lambda: f"node{rank // 3}")
+            engine = create_checkpoint_engine(DeepSpeedConfig(_config()),
+                                              groups,
+                                              zero_stage=0,
+                                              has_moe_layers=False,
+                                              optimize_dp_state=True)
+            replicated = engine.replicated(group)
+            replicated.save(state, path)
+            assert torch.equal(replicated.load(path, map_location="cpu")["w"], state["w"])
 
     @pytest.mark.parametrize("name,checkpoint,writer,aio", [
         ("decoupled", {}, {"decoupled": True}, {}),

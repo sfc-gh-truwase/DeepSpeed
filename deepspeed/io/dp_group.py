@@ -103,12 +103,15 @@ class DPGroup:
 
 
 def node_group(group):
-    """The ranks of ``group`` that are on the node of this rank: ``group`` itself if all are, else a new group. Every rank
-    of ``group`` must call it, but no others."""
-    nodes = [None] * dist.get_world_size(group)
-    dist.all_gather_object(nodes, node_id(), group=group)
-    ranks = [rank for rank, node in zip(dist.get_process_group_ranks(group), nodes) if node == node_id()]
-    return group if len(ranks) == len(nodes) else dist.new_group(ranks, use_local_synchronization=True)
+    """The ranks of ``group`` that are on the node of this rank: ``group`` itself if no rank's group is on two nodes, else
+    a new group. Every rank of the job must call it at the same point, each with its own group: for a new group PyTorch
+    may split the NCCL communicator of all ranks, which waits for those that do not make one."""
+    nodes, split = [None] * dist.get_world_size(), [None] * dist.get_world_size()
+    dist.all_gather_object(nodes, node_id())
+    members = dist.get_process_group_ranks(group)
+    ranks = [rank for rank in members if nodes[rank] == node_id()]
+    dist.all_gather_object(split, len(ranks) < len(members))
+    return dist.new_group(ranks, use_local_synchronization=True) if any(split) else group
 
 
 def step(dp, what):

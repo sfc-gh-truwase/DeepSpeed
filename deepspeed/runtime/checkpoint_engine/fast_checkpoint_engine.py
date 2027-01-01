@@ -30,6 +30,7 @@ class _ReplicatedState:
         self._dp_group, self._ranks_on_node = dp_group, ranks_on_node
         self._save_group = ranks_on_node if node_local else dp_group
         self._writer_factory, self._verify = writer_factory, verify
+        self._reader = None  # kept from load to load: releasing the AIO contexts of its threads takes seconds
 
     def _step(self, group, what):
         """The ranks of ``group`` fail together; if there are others, on other nodes, they must too."""
@@ -47,8 +48,14 @@ class _ReplicatedState:
 
     def load(self, path: str, map_location=None):
         with self._step(self._ranks_on_node, f"loading {path}"):
-            with FastTorchReader(dp_group=self._ranks_on_node) as reader:
-                return reader.load(path, map_location, weights_only=False)
+            if self._reader is None:
+                with step(DPGroup.of(self._ranks_on_node), f"making a reader to load {path}"):
+                    reader = FastTorchReader(dp_group=self._ranks_on_node)
+                self._reader = reader  # only once every rank has one, so that all or none make it in the next load
+            try:
+                return self._reader.load(path, map_location, weights_only=False)
+            finally:
+                self._reader.close()  # frees its page-locked memory
 
 
 class FastCheckpointEngine(CheckpointEngine):
@@ -62,7 +69,7 @@ class FastCheckpointEngine(CheckpointEngine):
         self._single_file = writer_config[CHECKPOINT_DATA_PARALLEL] == CheckpointDataParallel.SINGLE_FILE
         self._verify = writer_config[CHECKPOINT_DATA_PARALLEL_VERIFY]
         self._node_local = config_params.use_node_local_storage
-        self._node_groups = {}  # the ranks on this node of each group given to ``replicated``
+        self._replicated = {}  # by the group given to ``replicated``
         if dp_writer_config is None:
             self._writer = None
         else:
@@ -95,9 +102,11 @@ class FastCheckpointEngine(CheckpointEngine):
 
     def replicated(self, dp_group):
         """With ``"data_parallel": "single_file"`` the ranks of ``dp_group`` save and load a file together. Every rank of
-        the group must call this, and then ``save`` or ``load`` of the result."""
+        the job must call this at the same point, each with its own group (see ``node_group``), and every rank of a group
+        ``save`` or ``load`` of the result."""
         if not self._single_file:
             return self
-        if dp_group not in self._node_groups:
-            self._node_groups[dp_group] = node_group(dp_group)
-        return _ReplicatedState(dp_group, self._node_groups[dp_group], self._writer, self._verify, self._node_local)
+        if dp_group not in self._replicated:
+            self._replicated[dp_group] = _ReplicatedState(dp_group, node_group(dp_group), self._writer, self._verify,
+                                                          self._node_local)
+        return self._replicated[dp_group]
