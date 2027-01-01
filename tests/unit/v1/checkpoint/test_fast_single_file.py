@@ -211,8 +211,8 @@ class TestEngine(_SingleFileTest):
 
     def test_replicas_that_differ_raise_unless_not_verified(self, tmpdir):
         save_dir, last = _shared_dir(tmpdir) / f"{dist.get_world_size()}", dist.get_world_size() - 1
-        for verify in (True, False):
-            engine = _engine(_config(data_parallel_verify=verify))
+        for verify in (True, False, None):  # None: not configured, which does not verify
+            engine = _engine(_config(**({} if verify is None else {"data_parallel_verify": verify})))
             if dist.get_rank() == last:
                 engine.module.linears[1].weight.data[0, 0] += 1
             error = ""
@@ -221,7 +221,7 @@ class TestEngine(_SingleFileTest):
             except DPGroupError as e:
                 error = str(e)
             dist.barrier()
-            assert ("linears.1.weight" in error) == verify
+            assert ("linears.1.weight" in error) == bool(verify)
             assert os.path.exists(save_dir / TAG / MODEL_STATES) == (not verify)
 
 
