@@ -71,6 +71,7 @@ class FastCheckpointEngine(CheckpointEngine):
         self._verify = writer_config[CHECKPOINT_DATA_PARALLEL_VERIFY]
         self._node_local = config_params.use_node_local_storage
         self._replicated = {}  # by the group given to ``replicated``
+        self._reader = None  # of files in parts, kept from load to load as in ``_ReplicatedState``
         if dp_writer_config is None:
             self._writer = None
         else:
@@ -91,8 +92,12 @@ class FastCheckpointEngine(CheckpointEngine):
 
     def load(self, path: str, map_location=None):
         if Manifest.read(path) is not None:  # saved by an engine for which the state in it was replicated
-            with FastTorchReader() as reader:
-                return reader.load(path, map_location, weights_only=False)
+            if self._reader is None:
+                self._reader = FastTorchReader()
+            try:
+                return self._reader.load(path, map_location, weights_only=False)
+            finally:
+                self._reader.close()  # frees its page-locked memory
         sd = torch.load(path, map_location=map_location, weights_only=False)
         return sd
 
