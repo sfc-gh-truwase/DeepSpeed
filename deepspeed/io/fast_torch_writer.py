@@ -38,13 +38,15 @@ class FastTorchWriter:
             Keyword-only.
         dp_group: A ``torch.distributed`` process group whose ranks all have the object to save, such as a data parallel
             group. Every rank must then call ``save`` with the same arguments; each copies and writes 1/N of the file,
-            which is the one that the first rank would write without a group. The ranks must be on one node or
-            share the file system of the file. The file is written as ``path + ".dp_tmp"`` and renamed when every rank
-            has synced its part, and an error on one rank raises on all of them (see ``FastFileWriter``). Every rank
-            has a buffer of ``window_bytes``. Default: None, one writer. Keyword-only.
+            which is the one that the first rank would write without a group, to a part of its own, and ``path`` is a
+            manifest of the parts. ``torch.load`` cannot read that: load it with ``FastTorchReader``, or make the one
+            file with ``deepspeed.io.merge_parts``. The ranks must be on one node or share the file system of the
+            file. ``path`` is replaced when every rank has synced its part, and an error on one rank raises on all of
+            them (see ``FastFileWriter``). Every rank has a buffer of ``window_bytes``. Default: None, one writer.
+            Keyword-only.
         dp_verify: With ``dp_group``, compare a digest of every tensor across the ranks before the file is written, and
             raise on all of them, with the name of the first tensor that differs, if their values are not the same.
-            Without it, ranks with different values write a file that mixes them. Default: False. Keyword-only.
+            Without it, ranks with different values write parts that do not belong together. Default: False. Keyword-only.
         **kwargs: The handle and buffer to make without ``config``:
 
             - ``par`` (int, default 4): intra-op parallelism of the DeepNVMe handle. Writes are aligned to

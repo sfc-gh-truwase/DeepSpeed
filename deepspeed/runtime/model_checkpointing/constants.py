@@ -27,7 +27,7 @@ CHECKPOINT_FORMAT = '''
     "io_buffer_size": 256e6,
     "io_buffer_double": True,
     "show_statistics": False,
-    "data_parallel": [replica|socket|machine|single_file],
+    "data_parallel": [replica|socket|machine|parts],
     "data_parallel_verify": False,
     "io_multiplier": 1,
   }
@@ -76,12 +76,12 @@ class CheckpointDataParallel:
     REPLICA = "REPLICA"
     SOCKET = "SOCKET"
     MACHINE = "MACHINE"
-    SINGLE_FILE = "SINGLE_FILE"  # every rank writes a share of one file, where the others write a file per writer
+    PARTS = "PARTS"  # every rank writes a part of a file, where the writers of the others write a whole file each
 
 
 CHECKPOINT_DATA_PARALLEL_UNITS = [
     CheckpointDataParallel.REPLICA, CheckpointDataParallel.SOCKET, CheckpointDataParallel.MACHINE,
-    CheckpointDataParallel.SINGLE_FILE
+    CheckpointDataParallel.PARTS
 ]
 
 CHECKPOINT_DATA_PARALLEL_VERIFY = "data_parallel_verify"

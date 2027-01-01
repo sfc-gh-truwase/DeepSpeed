@@ -10,6 +10,10 @@ reading a large file moves its bytes once, without filling the page cache. ``Fas
 from that file window by window while the previous window is written, so re-saving a loaded checkpoint faults in none of
 its pages. Such tensors must not have been modified in place. ``FastFileReader.batch`` reads ranges of a file into new
 storages (host memory or an accelerator); ``FastTorchReader.load`` uses it to read the tensors of a checkpoint.
+
+``batch`` and ``read_ranges`` also read a file that the ranks of a ``dp_group`` saved in parts (see ``parts.py``), by the name
+of its manifest: offsets are then those in the file that the parts make up. They raise, before anything is read, if a part
+is missing or does not have its size.
 """
 
 import ctypes
@@ -27,6 +31,7 @@ from deepspeed.ops.op_builder import AsyncIOBuilder
 
 from .dp_group import DPExchange, DPGroup, DPGroupError, require_same
 from .dp_host import HostImage, SharedBytes, copy_threads, node_id, spans_of, split
+from .parts import LogicalFile
 
 BLOCK = 4096
 _GAP = 1 << 20  # source ranges this close together are read as one
@@ -124,7 +129,8 @@ class _ReadBatch:
     A failed read on one rank raises on every rank."""
 
     def __init__(self, reader, path):
-        self.reader, self.path, self.size = reader, path, os.path.getsize(path)
+        self.reader, self.path, self.file = reader, path, LogicalFile(path)
+        self.size = self.file.size
         self.items, self.directs, self.done = [], [], False
         self.image = None  # where the host storages are with dp_host_shared
 
@@ -165,10 +171,10 @@ class _ReadBatch:
         self.done = True
         items, directs, self.items, self.directs = self.items, self.directs, None, None
         if self.reader.dp is None:
-            self.reader._fill(self.path, items, directs)
+            self.reader._fill(self.file, items, directs)
         else:
             image, self.image = self.image, None
-            self.reader._fill_dp(self.path, self.size, items, image)
+            self.reader._fill_dp(self.file, items, image)
 
 
 class FastFileReader:
@@ -181,7 +187,8 @@ class FastFileReader:
 
     ``dp_group`` is an optional ``torch.distributed`` process group whose ranks all read the same ranges of the same
     files with ``batch``, as the ranks of a data parallel group load the same model state. Each rank then reads 1/N of
-    the bytes. The ranks must be on one node or share the file system of the files.
+    the bytes, whether one rank wrote the file or any number of them did, in parts. The ranks must be on one node or
+    share the file system of the files.
 
     - Storages on an accelerator: a rank reads chunks of ``dp_chunk_bytes`` and gets the rest from the others in an
       all-gather per N chunks, on the accelerator if the group has a backend for it (NCCL), which takes
@@ -383,9 +390,16 @@ class FastFileReader:
 
     def read_ranges(self, path, ranges):
         """``ranges``: ``[(offset, nbytes)]`` of ``path``. Returns one uint8 array per range, views of a page-locked
-        buffer that the next read reuses."""
-        place = self.read_jobs([(i, path, off, n) for i, (off, n) in enumerate(ranges)])
-        return [self.xnp[place[i]:place[i] + n] for i, (_, n) in enumerate(ranges)]
+        buffer that the next read reuses, or a copy for a range that is in more than one part of the file."""
+        file = LogicalFile(path)
+        extents = [file.extents(off, n) for off, n in ranges]
+        place = self.read_jobs([((i, k), *extent) for i, pieces in enumerate(extents)
+                                for k, extent in enumerate(pieces)])
+        out = []
+        for i, pieces in enumerate(extents):
+            views = [self.xnp[place[i, k]:place[i, k] + n] for k, (_, _, n) in enumerate(pieces)]
+            out.append(views[0] if len(views) == 1 else np.concatenate([np.empty(0, np.uint8), *views]))
+        return out
 
     def read_tensors(self, tensors, src_path):
         """Copies of ``tensors`` (views of the memory-mapped ``src_path``) read with O_DIRECT, as views of a page-locked
@@ -429,7 +443,20 @@ class FastFileReader:
         _advise_huge_pages(whole.data_ptr(), whole.numel())
         return torch.frombuffer(mapping, dtype=torch.uint8, count=nbytes, offset=head).untyped_storage(), whole
 
-    def _fill_direct(self, path, directs):
+    def _direct_reads(self, file, directs):
+        """``directs`` (see ``_fill_direct``) as ``[(file name, offset, nbytes, memory)]``, of which all but the last of a
+        storage that is in more than one part of the file must not write past ``nbytes``."""
+        reads = []
+        for off, nbytes, whole in sorted(directs, key=lambda d: d[0]):
+            head = off % BLOCK
+            extents, position = file.extents(off - head, head + nbytes), 0
+            for path, a, n in extents:
+                last = position + n == head + nbytes
+                reads.append((path, a, n, whole[position:] if last else whole[position:position + n]))
+                position += n
+        return reads
+
+    def _fill_direct(self, file, directs):
         """Reads ``directs`` (``[(file offset, nbytes, mapping from _direct_storage)]``) straight into their storages.
         The memory is not faulted in beforehand: the threads of the handles fault it in as they submit their shares of a
         read, so that many of them (``direct_par``) do it at once, while the reads they submitted earlier are running.
@@ -440,8 +467,7 @@ class FastFileReader:
             # a batch in flight, so a context of that many blocks is enough: 32 events instead of 128 for 16 threads.
             depth = min(self.queue_depth, max(1, _DIRECT_BATCH_BYTES // (self.direct_par * self.block_size)))
             self.dhandles = [self._new_handle(self.direct_par, depth) for _ in range(2)]
-        size, unit = os.path.getsize(path), BLOCK * self.direct_par
-        directs = sorted(directs, key=lambda d: d[0])
+        sizes, unit = {path: os.path.getsize(path) for path, _ in file.files}, BLOCK * self.direct_par
         queued = [0, 0]  # reads in flight on each handle
         batch = batch_ops = batch_bytes = 0
 
@@ -452,7 +478,7 @@ class FastFileReader:
                 _wait(self.dhandles[h], submitted)
                 self.stat["read"] += time.monotonic() - t
 
-        def submit(buf, a):
+        def submit(buf, path, a):
             h = batch % 2
             status = self.dhandles[h].async_pread(buf, path, a)
             if status != 0:
@@ -460,31 +486,31 @@ class FastFileReader:
             queued[h] += 1
 
         try:
-            for off, nbytes, whole in directs:
-                a = off - off % BLOCK
+            for path, a, n, memory in self._direct_reads(file, directs):
                 if not batch_ops:
                     drain(batch % 2)  # the handle's previous batch must be done before this one starts
-                if a + whole.numel() > size:  # DeepNVMe rejects reads past the end of the file: read the rest buffered
-                    n_al = (size - a) // unit * unit
-                    if n_al:
-                        submit(whole.narrow(0, 0, n_al), a)
-                    if off + nbytes - a > n_al:
-                        fd = os.open(path, os.O_RDONLY)
-                        try:
-                            rest = os.pread(fd, off + nbytes - a - n_al, a + n_al)
-                        finally:
-                            os.close(fd)
-                        if len(rest) != off + nbytes - a - n_al:
-                            raise RuntimeError(f"{path} ends before byte {off + nbytes}")
-                        whole.numpy()[n_al:n_al + len(rest)] = np.frombuffer(rest, np.uint8)
-                else:
-                    submit(whole, a)
-                self.stat["bytes"] += nbytes
-                batch_ops, batch_bytes = batch_ops + 1, batch_bytes + whole.numel()
+                n_al = _round_up(n, unit)
+                if n_al > memory.numel() or a + n_al > sizes[path]:
+                    # DeepNVMe rejects reads past the end of the file, and what follows in the memory may be another
+                    # read's: read the rest buffered
+                    n_al = n // unit * unit
+                if n_al:
+                    submit(memory.narrow(0, 0, n_al), path, a)
+                if n > n_al:
+                    fd = os.open(path, os.O_RDONLY)
+                    try:
+                        rest = os.pread(fd, n - n_al, a + n_al)
+                    finally:
+                        os.close(fd)
+                    if len(rest) != n - n_al:
+                        raise RuntimeError(f"{path} ends before byte {a + n}")
+                    memory.numpy()[n_al:n] = np.frombuffer(rest, np.uint8)
+                batch_ops, batch_bytes = batch_ops + 1, batch_bytes + n
                 if batch_ops >= _DIRECT_BATCH_OPS or batch_bytes >= _DIRECT_BATCH_BYTES:
                     batch, batch_ops, batch_bytes = batch + 1, 0, 0
             drain(0)
             drain(1)
+            self.stat["bytes"] += sum(nbytes for _, nbytes, _ in directs)
         except BaseException:
             for h, n in zip(self.dhandles, queued):  # reads already queued write into the memory of the storages
                 if n:
@@ -494,29 +520,35 @@ class FastFileReader:
                         pass
             raise
 
-    def _windows(self, items):
-        """``items`` (``[(file offset, nbytes, destination storage)]``) as windows of pieces ``(file offset, nbytes,
+    def _windows(self, file, items):
+        """``items`` (``[(offset in file, nbytes, destination storage)]``) as windows of pieces ``(file name, offset, nbytes,
         destination uint8 tensor, offset in it)`` whose reads, merged and aligned as ``_submit`` does, fit a window."""
         views = []
         for off, nbytes, storage in items:
             dst = torch.empty(0, dtype=torch.uint8, device=storage.device)
             dst.set_(storage, 0, (nbytes, ))
             views.append((off, nbytes, dst, 0))
-        return self._pack(views)
+        return self._pack(file, views)
 
-    def _pack(self, views):
-        """``_windows`` for ``[(file offset, nbytes, destination uint8 tensor, offset in it)]``."""
+    def _pack(self, file, views):
+        """``_windows`` for ``[(offset in file, nbytes, destination uint8 tensor, offset in it)]``."""
         size, unit = self.lwin, self.unit
+        pieces = []
+        for off, nbytes, dst, base in views:
+            for path, at, n in file.extents(off, nbytes):
+                pieces.append((path, at, n, dst, base))
+                base += n
         windows, cur = [], []
-        used = start = end = 0  # bytes of the window's earlier reads; [start, end) of its last read
-        for off, nbytes, dst, base in sorted(views, key=lambda v: v[0]):
+        last, used, start, end = None, 0, 0, 0  # [start, end) of file last is the window's last read, after used bytes
+        for path, off, nbytes, dst, base in sorted(pieces, key=lambda p: p[:2]):
             a = 0
             while a < nbytes:
                 pos = off + a
-                if cur and pos < start:  # an overlapping range: _submit would merge it with reads past the window
+                if cur and path == last and pos < start:
+                    # an overlapping range: _submit would merge it with reads past the window
                     windows.append(cur)
                     cur, used = [], 0
-                join = cur and pos <= end + _GAP
+                join = cur and path == last and pos <= end + _GAP
                 before = used + _round_up(end - start, unit) if cur and not join else used
                 first = start if join else pos // BLOCK * BLOCK
                 n = min(nbytes - a, first + size - before - pos)  # the read [first, pos + n) ends within the window
@@ -524,38 +556,38 @@ class FastFileReader:
                     windows.append(cur)
                     cur, used = [], 0
                     continue
-                used, start, end = before, first, max(end, pos + n) if join else pos + n
-                cur.append((pos, n, dst, base + a))
+                last, used, start, end = path, before, first, max(end, pos + n) if join else pos + n
+                cur.append((path, pos, n, dst, base + a))
                 a += n
         if cur:
             windows.append(cur)
         return windows
 
-    def _fill(self, path, items, directs=()):
-        """Reads ``items`` (``[(file offset, nbytes, destination storage)]``) into their storages, and ``directs``."""
+    def _fill(self, file, items, directs=()):
+        """Reads ``items`` (``[(offset in file, nbytes, destination storage)]``) into their storages, and ``directs``."""
         if directs:
-            self._fill_direct(path, directs)
-        windows = self._windows(items)
+            self._fill_direct(file, directs)
+        windows = self._windows(file, items)
         if windows:
-            self._fill_windows(path, windows)
+            self._fill_windows(windows)
 
-    def _fill_dp(self, path, size, items, image=None):
+    def _fill_dp(self, file, items, image=None):
         """``_fill`` with the ranks of the group. ``image``: where the host storages are, if they are to be mapped."""
-        items = sorted(items, key=lambda it: it[0])
+        path, items = file.path, sorted(items, key=lambda it: it[0])
         with self.dp.step(f"preparing to read {path}") as step:
             ranges = [(off, nbytes, storage.device.type) for off, nbytes, storage in items]
-            step.value = size, hashlib.sha256(repr(ranges).encode()).hexdigest()
+            step.value = file.identity(), hashlib.sha256(repr(ranges).encode()).hexdigest()
         require_same(step.values, f"file, ranges or devices to read from {path}")
         host = [it for it in items if it[2].device.type == "cpu"]
         if host:
-            self._fill_host(path, size, host, image)
+            self._fill_host(file, host, image)
         if len(host) < len(items):
-            self._fill_exchange(path, size, [it for it in items if it[2].device.type != "cpu"])
+            self._fill_exchange(file, [it for it in items if it[2].device.type != "cpu"])
 
-    def _fill_host(self, path, size, items, image):
+    def _fill_host(self, file, items, image):
         """Each rank reads its part of the file into memory that all of them share, and then copies the bytes to its
         storages, or maps them there (``image``)."""
-        dp, shared, phases, unit = self.dp, None, {}, BLOCK * self.direct_par
+        dp, path, shared, phases, unit = self.dp, file.path, None, {}, BLOCK * self.direct_par
         before = self.stat["bytes"]
         start = time.monotonic()
         try:
@@ -572,7 +604,7 @@ class FastFileReader:
             phases["allocate"] = time.monotonic() - start
             with dp.step(f"reading {path}"):
                 shared.open(names)
-                self._fill_direct(path, shared.reads(spans, size, unit))
+                self._fill_direct(file, shared.reads(spans, file.size, unit))
                 shared.whole = None
                 phases["read"] = time.monotonic() - start - phases["allocate"]
             # What this rank read of the items, without the bytes between them
@@ -594,32 +626,32 @@ class FastFileReader:
         phases["free"] = time.monotonic() - copied
         self.dp_phases = phases
 
-    def _fill_exchange(self, path, size, items):
+    def _fill_exchange(self, file, items):
         """The ranks send each other what they read, for storages on an accelerator: every round of the
         exchange is one or more windows of its own, so that with two windows a rank reads its chunk of the next round
         while this one is exchanged."""
-        dp = self.dp
+        dp, path = self.dp, file.path
         with dp.step(f"preparing to read {path}") as step:
             exchange = DPExchange(dp, items, self.dp_chunk_bytes)
             windows, last = [], []
             for k in range(len(exchange.rounds)):
-                mine = self._pack(exchange.own(k)) or [[]]  # a rank with nothing to read still joins the round
+                mine = self._pack(file, exchange.own(k)) or [[]]  # a rank with nothing to read still joins the round
                 windows += mine
                 last += [False] * (len(mine) - 1) + [True]
             if windows:
                 self._ensure_lbuf()
-            step.value = size, exchange.signature()
+            step.value = exchange.signature()
         require_same(step.values, f"file, ranges or devices to read from {path}")
         with dp.step(f"reading {path}"):
             try:
                 if windows:
-                    self._fill_windows(path, windows, lambda i: exchange.run() if last[i] else None)
+                    self._fill_windows(windows, lambda i: exchange.run() if last[i] else None)
                 exchange.synchronize()
             except BaseException:
                 exchange.drain()
                 raise
 
-    def _fill_windows(self, path, windows, copied=None):
+    def _fill_windows(self, windows, copied=None):
         """``copied(i)`` is called once the copies of window ``i`` are done, or queued for an accelerator."""
         self._ensure_lbuf()
         bufs, nps, count = self.lbuf, self.lnp, self.lcount
@@ -630,7 +662,7 @@ class FastFileReader:
             """Host copies complete here, one at a time: each is already spread over torch's intra-op threads, and
             concurrent copies were slower on an H200 node. Returns events for the asynchronous device copies."""
             streams = {}
-            for k, (_, n, dst, a) in enumerate(w):
+            for k, (_, _, n, dst, a) in enumerate(w):
                 src = bufs[slot][place[k]:place[k] + n]
                 if dst.device.type == "cpu":
                     dst[a:a + n].copy_(src)
@@ -655,7 +687,7 @@ class FastFileReader:
             slot = i % count
             release(pending[slot])
             pending[slot] = None
-            jobs = [(k, path, off, n) for k, (off, n, _, _) in enumerate(windows[i])]
+            jobs = [(k, path, off, n) for k, (path, off, n, _, _) in enumerate(windows[i])]
             reads[slot] = self._submit(self.handles[slot], lambda: bufs[slot], lambda: nps[slot], ensure, jobs)
 
         try:
@@ -670,7 +702,7 @@ class FastFileReader:
                     t = time.monotonic()
                     _wait(self.handles[slot], submitted)
                     self.stat["read"] += time.monotonic() - t
-                self.stat["bytes"] += sum(n for _, n, _, _ in w)
+                self.stat["bytes"] += sum(n for _, _, n, _, _ in w)
                 pending[slot] = copy(w, place, slot)
                 if copied is not None:
                     copied(i)

@@ -70,7 +70,8 @@ class FastSafeReader:
 
         Args:
             path: The safetensors file, on Linux (a ``str`` or ``os.PathLike``), on a file system that supports
-                O_DIRECT.
+                O_DIRECT. Or what ``FastSafeWriter`` leaves with a ``dp_group``, a file in parts, which ``load_file``
+                cannot read; any number of ranks can load it, also one without a ``dp_group``.
             device: Where to put every tensor: a device string or a ``torch.device``. Integers, which ``load_file``
                 takes for a CUDA device, raise ``TypeError``.
 
@@ -88,9 +89,10 @@ class FastSafeReader:
                 or a tensor has a dtype that torch does not have (``F6_E2M3``, ``F6_E3M2``), or is an ``F4`` tensor of
                 odd last dimension, or ``device`` is ``meta``.
             NotImplementedError: this machine is not little-endian.
-            OSError: the file system of ``path`` does not support O_DIRECT, or the file is missing
+            OSError: the file system of ``path`` does not support O_DIRECT, or the file or a part of it is missing
                 (``FileNotFoundError``).
-            RuntimeError: a DeepNVMe read failed.
+            RuntimeError: a part of the file does not have the size that it was written with, or a DeepNVMe read
+                failed.
 
             All of these except a failed read are raised before anything is read, and there is no fallback to
             ``safetensors``. After a failed read, ``load`` has waited for the reads and copies already queued.
@@ -116,9 +118,9 @@ class FastSafeReader:
             raise TypeError(f"FastSafeReader.load needs a file name, not {type(path).__name__}")
         path = os.fsdecode(path)
         check_little_endian()
-        start, entries, _ = read_header(path)
-        layout = [(name, info["data_offsets"], *torch_dtype_and_shape(path, name, info)) for name, info in entries]
         batch = self._reader.batch(path)
+        start, entries, _ = read_header(batch.path, batch.file)
+        layout = [(name, info["data_offsets"], *torch_dtype_and_shape(path, name, info)) for name, info in entries]
         tensors = {}
         for name, (begin, end), dtype, shape in layout:
             storage = batch.add(start + begin, end - begin, device)

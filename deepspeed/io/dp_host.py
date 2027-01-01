@@ -120,6 +120,14 @@ def populate(address, nbytes, threads):
             run(job)
 
 
+def memory_file(name):
+    """The descriptor of a new file in memory, which is freed when no process has it open or mapped."""
+    fd = _libc().memfd_create(name.encode(), _MFD_CLOEXEC)
+    if fd < 0:
+        raise _os_error("memfd_create")
+    return fd
+
+
 class HostImage:
     """The addresses for the bytes of a file of ``size`` bytes, at which ``SharedBytes.map_into`` later puts the bytes. Until
     then they read as zeros. The memory is unmapped when the last storage is gone."""
@@ -147,10 +155,7 @@ class SharedBytes:
         self.bounds, self.rank = bounds, rank
         self.fds = [None] * (len(bounds) - 1)
         self.whole = None  # this rank's memory file, while it is read into
-        fd = _libc().memfd_create(b"deepspeed-dp-load", _MFD_CLOEXEC)
-        if fd < 0:
-            raise _os_error("memfd_create")
-        self.fds[rank] = fd
+        fd = self.fds[rank] = memory_file("deepspeed-dp-load")
         start, end = bounds[rank], bounds[rank + 1]
         try:
             if start < end:

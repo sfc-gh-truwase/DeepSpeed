@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # DeepSpeed Team
-"""The ``dp_group`` of the fast writers and readers: the ranks of a group write one file together, the same as one writer
-writes, and load a file together, with the same result on every rank as a load on its own. On the CPU, with gloo."""
+"""The ``dp_group`` of the fast writers and readers: the ranks of a group write the parts of a file, which together are the
+file that one writer writes, and load a file together, in parts or not, with the same result on every rank as a load on
+its own. On the CPU, with gloo."""
 import contextlib
 import gc
 import os
@@ -13,6 +14,7 @@ import socket
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 import torch
@@ -21,13 +23,14 @@ import torch.distributed as dist
 import deepspeed
 from deepspeed.accelerator import get_accelerator
 from deepspeed.io import (FastFileReader, FastFileWriter, FastFileWriterConfig, FastSafeReader, FastSafeWriter,
-                          FastTorchReader, FastTorchWriter)
+                          FastTorchReader, FastTorchWriter, merge_parts)
 from deepspeed.io import dp_group as dp_module
 from deepspeed.io import (dp_host, dp_verify, fast_file_reader, fast_file_writer, fast_safe_writer, fast_torch_writer,
-                          safetensors_format, zip_plan)
+                          parts, safetensors_format, zip_plan)
 from deepspeed.io.constants import AIO_WRITE_BYTES_KEY, SLOW_WRITE_BYTES_KEY
 from deepspeed.io.dp_group import DPExchange, DPGroupError, shares
 from deepspeed.io.dp_host import SharedBytes, spans_of, split
+from deepspeed.io.parts import LogicalFile, Manifest, PartsSave
 from deepspeed.ops.op_builder import AsyncIOBuilder
 
 from unit.common import DistributedTest
@@ -104,6 +107,31 @@ def _reference(face, obj, path):
     return pathlib.Path(path).read_bytes()
 
 
+def _files(path):
+    """The files of the checkpoint ``path``, and whatever else a save may have left next to it, by name."""
+    path = pathlib.Path(path)
+    return {
+        p.name: p.read_bytes()
+        for p in path.parent.glob(path.name + "*")
+        if not p.name.startswith((path.name + ".one", path.name + ".merged"))
+    }
+
+
+def _settled(path):
+    """``_files`` when no rank is changing them: every rank must call it."""
+    dist.barrier()
+    files = _files(path)
+    dist.barrier()
+    return files
+
+
+def _merged(path):
+    """What every rank gets when it makes the one file of the checkpoint ``path`` for itself: its name, and its bytes."""
+    out = f"{path}.merged{dist.get_rank()}"
+    merge_parts(path, out)
+    return out, pathlib.Path(out).read_bytes()
+
+
 def _assert_equal(got, want):
     assert list(got) == list(want)
     for name in want:
@@ -112,20 +140,25 @@ def _assert_equal(got, want):
 
 
 def _check_save(face, obj, tmpdir, name="ckpt", **kwargs):
+    """Saves ``obj`` with all ranks and returns the name of the checkpoint. The name of its one file is that of ``_merged``."""
     path = _shared_path(tmpdir, name)
     _save(face, obj, path, dist.group.WORLD, **kwargs)
-    data = pathlib.Path(path).read_bytes()  # before any barrier: complete when save returns on any rank
+    _, data = _merged(path)  # before any barrier: complete when save returns on any rank
     want = _reference(face, obj, path + ".one")
     assert len(data) == len(want)
     assert data == want
-    assert not os.path.exists(path + fast_file_writer.DP_TMP_SUFFIX)
+    names = [os.path.basename(file) for file, _ in LogicalFile(path).files]
+    assert len(names) == dist.get_world_size() and sorted(_settled(path)) == sorted([name, *names])
     return path
 
 
-def _check_load(face, obj, tmpdir, dp, one, slack=None):
+def _check_load(face, obj, tmpdir, dp, one, slack=None, in_parts=False):
     """``dp`` and ``one`` are readers with and without the group. ``slack``: how much more than 1/N a rank may read."""
     path = _shared_path(tmpdir, "ckpt")
-    _reference(face, obj, path)
+    if in_parts:
+        _save(face, obj, path, dist.group.WORLD)
+    else:
+        _reference(face, obj, path)
     dp._reader.stat["bytes"] = one._reader.stat["bytes"] = 0
     got, want = dp.load(path), one.load(path)
     _assert_equal(got, want)
@@ -184,12 +217,19 @@ class TestDPSave(_GlooTest):
     def test_the_file_is_that_of_one_writer(self, face, double_buffer, tmpdir):
         _require_aio()
         for name, obj in _states().items():
-            path = _check_save(face, obj, tmpdir, name, double_buffer=double_buffer)
+            merged, _ = _merged(_check_save(face, obj, tmpdir, name, double_buffer=double_buffer))
             if face == "torch":  # torch checks the CRC of the pickle; the bytes were compared above
-                _assert_equal(torch.load(path), obj)
+                _assert_equal(torch.load(merged), obj)
             else:
-                got = pytest.importorskip("safetensors.torch").load_file(path)
+                got = pytest.importorskip("safetensors.torch").load_file(merged)
                 _assert_equal({k: got[k] for k in obj}, obj)
+
+    def test_other_tools_do_not_take_the_manifest_for_a_checkpoint(self, face, tmpdir):
+        _require_aio()
+        path = _check_save(face, {"a": _bytes(5000, 1)}, tmpdir)
+        load = torch.load if face == "torch" else pytest.importorskip("safetensors.torch").load_file
+        with pytest.raises(Exception):  # of a type of their own
+            load(path)
 
     def test_each_rank_copies_and_writes_only_its_share(self, face, tmpdir):
         _require_aio()
@@ -214,7 +254,7 @@ class TestDPSave(_GlooTest):
             patch.setattr(module, "FastFileWriter", Recorder)
             patch.setattr(module.Plan, "fill", recording_fill)
             _save(face, obj, path, dist.group.WORLD)
-        size, ranks = os.path.getsize(path), dist.get_world_size()
+        size, ranks = LogicalFile(path).size, dist.get_world_size()
         stats = writers[0]._stats
         written = stats[AIO_WRITE_BYTES_KEY] + stats[SLOW_WRITE_BYTES_KEY]
         assert written == sum(filled)
@@ -227,26 +267,95 @@ class TestDPSave(_GlooTest):
         _require_aio()
         path = _check_save(face, _states()["many_small"], tmpdir)
         small = {"a": _bytes(5000, 1)}
+        old = set(_settled(path)) - {"ckpt"}
         _save(face, small, path, dist.group.WORLD)
-        assert pathlib.Path(path).read_bytes() == _reference(face, small, path + ".one")
+        assert _merged(path)[1] == _reference(face, small, path + ".one")
+        new = set(_settled(path)) - {"ckpt"}
+        assert len(old) == len(new) == dist.get_world_size() and not old & new
+
+    def _manifest_comes_last(self, face, tmpdir, publish):
+        """Whether every part is complete and has its name, and the old save is still there, when the first rank puts the
+        manifest in place. ``publish`` is what the ranks do to name their parts."""
+        path = _check_save(face, {"old": _bytes(3 * MIB, 1)}, tmpdir)
+        old, replace, seen = _settled(path), os.replace, []
+
+        def check_and_replace(source, target):
+            now = _files(path)
+            whole = all(len(now.get(part.name, b"")) == part.size for part in Manifest.read(source).parts)
+            seen.append(whole and old.items() <= now.items())
+            replace(source, target)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os, "replace", check_and_replace)
+            patch.setattr(PartsSave, "publish", publish)
+            _save(face, _states()["unaligned"], path, dist.group.WORLD)
+        dist.broadcast_object_list(seen := seen or [None])
+        return seen == [True]
+
+    def test_the_manifest_comes_last(self, face, tmpdir):
+        """The negative control is a rank that says that its part is there when it is not."""
+        _require_aio()
+        publish, last = PartsSave.publish, dist.get_world_size() - 1
+
+        def slowly(self):
+            time.sleep(0.5 * self.rank)
+            publish(self)
+
+        assert self._manifest_comes_last(face, tmpdir, slowly)
+        assert not self._manifest_comes_last(face, tmpdir, lambda self: self.rank == last or publish(self))
 
     def test_an_error_on_one_rank_raises_on_all_and_leaves_the_old_file(self, face, tmpdir):
         _require_aio()
         obj, rank = _states()["unaligned"], dist.get_rank()
         path = _check_save(face, {"old": _bytes(100, 1)}, tmpdir)
-        old = pathlib.Path(path).read_bytes()
+        old = _settled(path)
         module = fast_torch_writer if face == "torch" else fast_safe_writer
-        for owner, name in [(module, "_piece_bytes"), (FastFileWriter, "_construct"),
-                            (FastFileWriter, "_write_windows"), (module.Plan, "complete"),
-                            (fast_file_writer.os, "fsync")]:
+        for owner, name, failing in [(module, "_piece_bytes", 1), (FastFileWriter, "_construct", 1),
+                                     (FastFileWriter, "_write_windows", 1), (module.Plan, "complete", 1),
+                                     (os, "fsync", 1), (os, "rename", 1), (parts, "sync_directory", 1),
+                                     (Manifest, "to_bytes", 0), (os, "replace", 0)]:
             with pytest.MonkeyPatch.context() as patch:
-                if rank == 1:
+                if rank == failing:
                     patch.setattr(owner, name, _fail)
-                _raises_everywhere(lambda: _save(face, obj, path, dist.group.WORLD), OSError)
-            dist.barrier()
-            assert pathlib.Path(path).read_bytes() == old
-            assert not os.path.exists(path + fast_file_writer.DP_TMP_SUFFIX)
+                _raises_everywhere(lambda: _save(face, obj, path, dist.group.WORLD), OSError, failing)
+            assert _settled(path) == old, name
         _check_save(face, obj, tmpdir)  # the group still works
+
+    def test_a_failed_save_needs_names_of_its_own(self, face, tmpdir):
+        """Negative control of the test above: if two saves used the same names, the failed one would take the parts of
+        the other with it."""
+        _require_aio()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(fast_file_writer.secrets, "token_hex", lambda n: "0" * 2 * n)
+            path = _check_save(face, {"old": _bytes(100, 1)}, tmpdir)
+            old = _settled(path)
+            if dist.get_rank() == 0:
+                patch.setattr(os, "replace", _fail)
+            _raises_everywhere(lambda: _save(face, _states()["unaligned"], path, dist.group.WORLD), OSError, 0)
+        assert _settled(path) != old
+
+    def test_ranks_that_do_not_share_the_directory_raise(self, face, tmpdir):
+        _require_aio()
+        path, exists = _shared_path(tmpdir, "ckpt"), os.path.exists
+        with pytest.MonkeyPatch.context() as patch:
+            if dist.get_rank() == 1:  # which has a directory of the same name on another disk
+                patch.setattr(os.path, "exists", lambda p: exists(p) and ".part-00000" not in str(p))
+            _raises_everywhere(lambda: _save(face, {"a": _bytes(5000, 1)}, path, dist.group.WORLD), RuntimeError)
+        assert not _settled(path)
+
+    def test_a_copy_of_the_manifest_does_not_own_the_parts(self, face, tmpdir):
+        """A save over the copy leaves the parts to the original."""
+        _require_aio()
+        obj = {"a": _bytes(3 * MIB, 1)}
+        path, copy = _check_save(face, obj, tmpdir), _shared_path(tmpdir, "copy")
+        if dist.get_rank() == 0:
+            pathlib.Path(copy).write_bytes(pathlib.Path(path).read_bytes())
+        dist.barrier()
+        with _reader(face) as reader:
+            _assert_equal(reader.load(copy), obj)
+            dist.barrier()
+            _save(face, {"b": _bytes(5000, 2)}, copy, dist.group.WORLD)
+            _assert_equal(reader.load(path), obj)
 
     def test_ranks_that_save_different_things_raise(self, face, tmpdir):
         _require_aio()
@@ -255,8 +364,7 @@ class TestDPSave(_GlooTest):
         for obj in ({f"name{rank}": a}, {"a": _bytes(5000 + rank, 1)}, {"a": a} if rank else {"a": a, "b": b}):
             with pytest.raises(DPGroupError, match="do not have the same object"):
                 _save(face, obj, path, dist.group.WORLD)
-            dist.barrier()
-            assert not os.listdir(tmpdir) or not any(f.startswith("ckpt") for f in os.listdir(os.path.dirname(path)))
+            assert not _settled(path)
         with pytest.raises(DPGroupError, match="do not have the same file_path"):
             _save(face, {"a": a}, path + str(rank), dist.group.WORLD)
 
@@ -276,11 +384,10 @@ class TestDPSave(_GlooTest):
                 def skip(self, plan, source, lo, hi):
                     write_windows(self, plan, source, lo, hi)
                     with open(self._path, "r+b") as f:
-                        f.seek(lo)
                         f.write(bytes(hi - lo))
 
                 patch.setattr(FastFileWriter, "_write_windows", skip)
-            with pytest.raises(AssertionError):
+            with pytest.raises(AssertionError if broken == "patch" else RuntimeError):  # the latter for the CRC
                 _check_save(face, _states()["many_units"], tmpdir)
 
 
@@ -312,15 +419,13 @@ class TestDPVerify(_GlooTest):
         if rank == last:
             drifted["a"][MIB // 3] ^= 1
         path = _shared_path(tmpdir, "ckpt")
-        for old in (None, _reference(face, {"old": _bytes(100, 1)}, path + ".old")):
+        for old in (None, _reference(face, {"old": _bytes(100, 1)}, path + ".one")):
             if old is not None and rank == 0:
                 pathlib.Path(path).write_bytes(old)
             dist.barrier()
             with pytest.raises(DPGroupError, match=rf"\ba\b.* is different on rank {last} than on rank 0"):
                 _save(face, drifted, path, dist.group.WORLD, dp_verify=True)
-            dist.barrier()
-            assert not os.path.exists(path + fast_file_writer.DP_TMP_SUFFIX)
-            assert (pathlib.Path(path).read_bytes() if os.path.exists(path) else None) == old
+            assert _settled(path) == ({} if old is None else {"ckpt": old})
         _check_save(face, obj, tmpdir, dp_verify=True)  # the group still works
 
     def test_equal_replicas_write_the_file_of_one_writer(self, face, digest, tmpdir):
@@ -349,8 +454,7 @@ class TestDPVerify(_GlooTest):
                 patch.setattr(dp_verify, "digests", _fail)
             _raises_everywhere(lambda: _save(face, {"a": _bytes(5000, 1)}, path, dist.group.WORLD, dp_verify=True),
                                OSError)
-        dist.barrier()
-        assert not os.path.exists(path) and not os.path.exists(path + fast_file_writer.DP_TMP_SUFFIX)
+        assert not _settled(path)
 
 
 class TestDPSaveTorch(_GlooTest):
@@ -371,17 +475,19 @@ class TestDPSaveTorch(_GlooTest):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(torch.serialization, "location_tag", lambda storage: f"cuda:{9 + dist.get_rank()}")
             path = _check_save("torch", obj, tmpdir)
-        assert b"cuda:9" in pathlib.Path(path).read_bytes()
-        _assert_equal(torch.load(path, map_location="cpu"), obj)
+        merged, data = _merged(path)
+        assert b"cuda:9" in data
+        _assert_equal(torch.load(merged, map_location="cpu"), obj)
 
     def test_shared_storages_and_python_values(self, tmpdir):
         _require_aio()
         base = _bytes(6 * MIB, 1)
         obj = {"base": base, "view": base[MIB:3 * MIB], "tied": base, "step": 7, "args": {"lr": [0.1, None, "x"]}}
         path = _check_save("torch", obj, tmpdir)
-        got = torch.load(path)
-        assert got["step"] == 7 and got["args"] == obj["args"]
-        assert got["view"].untyped_storage().data_ptr() == got["base"].untyped_storage().data_ptr()
+        with _reader("torch") as reader:
+            for got in (torch.load(_merged(path)[0]), reader.load(path)):
+                assert got["step"] == 7 and got["args"] == obj["args"] and torch.equal(got["view"], obj["view"])
+                assert got["view"].untyped_storage().data_ptr() == got["base"].untyped_storage().data_ptr()
 
 
 class TestDPStream(_GlooTest):
@@ -405,7 +511,7 @@ class TestDPStream(_GlooTest):
                     assert writer.write(data[at:at + chunk]) == len(data[at:at + chunk])
                 assert not os.path.exists(path)
                 writer.close()
-                assert pathlib.Path(path).read_bytes() == data
+                assert _merged(path)[1] == data and len(_settled(path)) == 1 + dist.get_world_size()
                 written = writer._stats[AIO_WRITE_BYTES_KEY] + writer._stats[SLOW_WRITE_BYTES_KEY]
                 assert written <= (n // stripe // dist.get_world_size() + 1) * stripe
 
@@ -413,17 +519,43 @@ class TestDPStream(_GlooTest):
         _require_aio()
         config, obj = self._config(MIB), _states()["unaligned"]
         for save in (lambda w: w.save(obj), lambda w: torch.save(obj, w)):
-            files = []
-            for group in (dist.group.WORLD, None):
-                path = _shared_path(tmpdir, "save")
+            path = _shared_path(tmpdir, "save")
+            for name, group in ((path, dist.group.WORLD), (path + ".one", None)):
                 if group is not None or dist.get_rank() == 0:
-                    writer = FastFileWriter(path, config, dp_group=group)
+                    writer = FastFileWriter(name, config, dp_group=group)
                     save(writer)
                     writer.close()
                 dist.barrier()
-                files.append(pathlib.Path(path).read_bytes())
-            assert files[0] == files[1]
-            _assert_equal(torch.load(path), obj)
+            merged, data = _merged(path)
+            assert data == pathlib.Path(path + ".one").read_bytes()
+            _assert_equal(torch.load(merged), obj)
+            with _reader("torch", dist.group.WORLD) as dp, _reader("torch") as one:
+                _assert_equal(dp.load(path), obj)
+                _assert_equal(one.load(path), obj)
+
+    @pytest.mark.parametrize("direct_min_bytes", [0, 1])
+    def test_any_range_of_a_stream_can_be_read(self, direct_min_bytes, tmpdir):
+        """Within a stripe, and over several, which are in turn in the parts of all ranks: through the windows, and straight
+        into the memory of the storages."""
+        _require_aio()
+        stripe, path = 64 << 10, _shared_path(tmpdir, "stream")
+        data = _bytes(21 * stripe + 4321, 1)
+        writer = FastFileWriter(path, self._config(stripe), dp_group=dist.group.WORLD)
+        writer.write(data.numpy().tobytes())
+        writer.close()
+        ranges = [(0, len(data)), (0, 1), (stripe - 1, 2), (stripe, stripe), (3 * stripe + 5, 9 * stripe), (70_001, 300_007),
+                  (21 * stripe + 1, 4320), (len(data), 0)]  # yapf: disable
+        for group in (None, dist.group.WORLD):
+            reader = FastFileReader(dp_group=group, direct_min_bytes=direct_min_bytes, **READS)
+            batch = reader.batch(path)
+            storages = [batch.add(off, n, "cpu") for off, n in ranges]
+            batch.read()
+            views = reader.read_ranges(path, ranges)
+            for (off, n), storage, view in zip(ranges, storages, views):
+                assert bytes(storage) == bytes(view) == data[off:off + n].numpy().tobytes(), (off, n)
+            with pytest.raises(ValueError, match="not within"):
+                reader.batch(path).add(len(data), 1, "cpu")
+            reader.close()
 
     def test_the_legacy_format_is_rejected(self, tmpdir):
         """It names storages by their address, so the streams of the ranks differ."""
@@ -434,8 +566,7 @@ class TestDPStream(_GlooTest):
         writer.save(_states()["unaligned"], use_zipfile=False)
         with pytest.raises(DPGroupError, match="do not have the same bytes"):
             writer.close()
-        dist.barrier()
-        assert not os.path.exists(path) and len(keep) == 50 * dist.get_rank()
+        assert not _settled(path) and len(keep) == 50 * dist.get_rank()
 
     def test_a_failed_write_raises_on_every_rank_in_close(self, tmpdir):
         _require_aio()
@@ -449,8 +580,7 @@ class TestDPStream(_GlooTest):
             else:
                 writer.write(bytes(MIB))
             _raises_everywhere(writer.close, RuntimeError)
-        dist.barrier()
-        assert not os.path.exists(path) and not os.path.exists(path + fast_file_writer.DP_TMP_SUFFIX)
+        assert not _settled(path)
 
     def test_streams_that_differ_raise(self, tmpdir):
         _require_aio()
@@ -460,8 +590,7 @@ class TestDPStream(_GlooTest):
             writer.write(data)
             with pytest.raises(DPGroupError, match="do not have the same bytes"):
                 writer.close()
-            dist.barrier()
-            assert not os.path.exists(path)
+            assert not _settled(path)
 
     def test_large_writes_that_differ_raise_with_verify(self, tmpdir):
         _require_aio()
@@ -470,8 +599,16 @@ class TestDPStream(_GlooTest):
         writer.write(bytes(2 * MIB) + bytes([dist.get_rank()]))
         with pytest.raises(DPGroupError, match="do not have the same bytes"):
             writer.close()
-        dist.barrier()
-        assert not os.path.exists(path)
+        assert not _settled(path)
+
+
+@contextlib.contextmanager
+def _exchanged():
+    """Loads to the host take the path of those to an accelerator, which the CPU has not."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(FastFileReader, "_fill_host", lambda self, file, items, image: self._fill_exchange(file, items))
+        patch.setattr(SharedBytes, "__init__", _fail)
+        yield
 
 
 @pytest.mark.parametrize("face", ["torch", "safe"])
@@ -479,24 +616,21 @@ class TestDPLoadExchange(_GlooTest):
     """The path of loads to an accelerator: the ranks send each other what they read."""
 
     def run(self, **kwargs):
-        """Runs a test in a rank, where loads to the host take the path of those to an accelerator, which the CPU has not. A
-        fixture would patch only the process that starts the ranks."""
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(FastFileReader, "_fill_host",
-                          lambda self, path, size, items, image: self._fill_exchange(path, size, items))
-            patch.setattr(SharedBytes, "__init__", _fail)
+        """Runs a test in a rank. A fixture would patch only the process that starts the ranks."""
+        with _exchanged():
             super().run(**kwargs)
 
     @pytest.mark.parametrize("double_buffer", [True, False])
     @pytest.mark.parametrize("chunk", [100_003, 4 * MIB])
-    def test_every_rank_gets_what_it_loads_on_its_own(self, face, chunk, double_buffer, tmpdir):
+    @pytest.mark.parametrize("in_parts", [False, True])
+    def test_every_rank_gets_what_it_loads_on_its_own(self, face, in_parts, chunk, double_buffer, tmpdir):
         """Chunks that are aligned to nothing and smaller than a window, and chunks of several windows; the big tensor of
         "many_units" is read directly without the group."""
         _require_aio()
         kwargs = dict(dp_chunk_bytes=chunk, double_buffer=double_buffer)
         with _reader(face, dist.group.WORLD, **kwargs) as dp, _reader(face, **kwargs) as one:
             for obj in _states().values():
-                _check_load(face, obj, tmpdir, dp, one)
+                _check_load(face, obj, tmpdir, dp, one, in_parts=in_parts)
 
     def test_an_error_on_one_rank_raises_on_all(self, face, tmpdir):
         _require_aio()
@@ -554,14 +688,15 @@ class TestDPLoadExchange(_GlooTest):
 class TestDPLoadHost(_GlooTest):
     """Loads to the host: the ranks read into shared memory, and copy the bytes from there or map them (``shared``)."""
 
-    def test_every_rank_gets_what_it_loads_on_its_own(self, face, shared, tmpdir):
+    @pytest.mark.parametrize("in_parts", [False, True])
+    def test_every_rank_gets_what_it_loads_on_its_own(self, face, in_parts, shared, tmpdir):
         _require_aio()
         with _reader(face, dist.group.WORLD, dp_host_shared=shared) as dp, _reader(face) as one:
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(dp_module.DPGroup, "all_gather", _fail)  # no collective carries the bytes
                 for name, obj in _states().items():
                     slack = dp_host.HUGE_PAGE if name == "many_units" else MIB // 8
-                    got = _check_load(face, obj, tmpdir, dp, one, slack)
+                    got = _check_load(face, obj, tmpdir, dp, one, slack, in_parts)
                     assert bool(_shared_memory()) == (shared and name != "no_tensor")
                     del got
                     assert not _shared_memory()
@@ -735,6 +870,101 @@ class TestDPLoadHostTorch(_GlooTest):
             _assert_equal(got, {"b": obj["b"]})
 
 
+def _raises(call, kind, match):
+    """What is wrong with what ``call`` raises, or None. It does not raise, which would leave the other ranks waiting."""
+    try:
+        call()
+    except Exception as e:
+        return None if isinstance(e, kind) and match in str(e) else repr(e)
+    return "nothing raised"
+
+
+@pytest.mark.parametrize("face", ["torch", "safe"])
+class TestDPParts(_GlooTest):
+    """Files in parts that are not whole."""
+
+    def _loads(self, face, path):
+        """Every way to read the checkpoint ``path``."""
+        world = dist.group.WORLD
+        for group, shared in ((None, False), (world, False), (world, True)):
+            with _reader(face, group, dp_host_shared=shared) as reader:
+                yield lambda: reader.load(path)
+        with _exchanged(), _reader(face, world) as reader:
+            yield lambda: reader.load(path)
+        with contextlib.closing(FastFileReader(**READS)) as reader:
+            yield lambda: reader.read_ranges(path, [(0, 1)])
+        yield lambda: merge_parts(path, f"{path}.merged{dist.get_rank()}")
+
+    def _check_raises(self, face, path, kind, name):
+        wrong = [_raises(load, kind, os.path.basename(name)) for load in self._loads(face, path)]
+        wrong.append("merged" if os.path.exists(f"{path}.merged{dist.get_rank()}") else None)
+        everywhere = [None] * dist.get_world_size()
+        dist.all_gather_object(everywhere, wrong)
+        assert not any(map(any, everywhere)), everywhere
+
+    def test_a_part_that_is_missing_or_not_whole_or_of_another_save_raises(self, face, tmpdir):
+        _require_aio()
+        path, other = _shared_path(tmpdir, "ckpt"), _shared_path(tmpdir, "other")
+        obj = _states()["many_units"]
+        _save(face, obj, path, dist.group.WORLD)
+        _save(face, obj, other, dist.group.WORLD)
+        part, foreign = LogicalFile(path).files[1][0], LogicalFile(other).files[1][0]
+        aside, first = pathlib.Path(other + ".aside"), dist.get_rank() == 0
+        dist.barrier()  # every rank has found the parts
+        for kind, damage in (
+            (FileNotFoundError, lambda: os.rename(part, aside)),
+            (RuntimeError, lambda: pathlib.Path(part).write_bytes(aside.read_bytes()[:-1])),
+            (RuntimeError, lambda: pathlib.Path(part).write_bytes(aside.read_bytes() + b"x")),
+            # The part of the same rank in a save of the same state: it has the right size, but the wrong name
+            (FileNotFoundError, lambda: (os.unlink(part), os.rename(foreign, part.rpartition(".")[0] + pathlib.Path(foreign).suffix))),
+        ):  # yapf: disable
+            if first:
+                damage()
+            dist.barrier()
+            self._check_raises(face, path, kind, part)
+        if first:
+            os.rename(aside, part)
+        dist.barrier()
+        with _reader(face, dist.group.WORLD) as reader:  # the group still works
+            got = reader.load(path)
+        _assert_equal({k: got[k] for k in obj}, obj)
+
+    def test_merging_checks_the_bytes(self, face, tmpdir):
+        """A load does not: no rank reads a whole part."""
+        _require_aio()
+        path = _check_save(face, _states()["unaligned"], tmpdir)
+        dist.barrier()
+        part = LogicalFile(path).files[-1][0]
+        dist.barrier()
+        if dist.get_rank() == 0:
+            with open(part, "r+b") as f:
+                f.seek(MIB // 2)
+                byte = f.read(1)[0]
+                f.seek(MIB // 2)
+                f.write(bytes([byte ^ 1]))
+        dist.barrier()
+        out = f"{path}.merged{dist.get_rank()}"
+        os.unlink(out)
+        with pytest.raises(RuntimeError, match=f"{os.path.basename(part)}.*CRC-32"):
+            merge_parts(path, out)
+        assert not [name for name in os.listdir(os.path.dirname(path)) if name.startswith(os.path.basename(out))]
+
+    def test_merging_in_pieces_and_in_place(self, face, tmpdir):
+        _require_aio()
+        path = _check_save(face, _states()["many_units"], tmpdir)
+        want = pathlib.Path(path + ".one").read_bytes()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(parts, "_MERGE_BYTES", 1_000_003)
+            assert _merged(path)[1] == want
+        dist.barrier()
+        if dist.get_rank() == 0:
+            merge_parts(path, path)
+        dist.barrier()
+        assert pathlib.Path(path).read_bytes() == want
+        with pytest.raises(ValueError, match="not a checkpoint in parts"):
+            merge_parts(path, path + ".merged")
+
+
 @pytest.mark.parametrize("face", ["torch", "safe"])
 class TestDPGroups(_GlooTest):
     # With gloo on a machine with GPUs, which DeepSpeed binds to the process group, new_group raises in the other ranks
@@ -770,6 +1000,52 @@ class TestDPGroups(_GlooTest):
             _assert_equal(one.load(path), obj)
         with pytest.raises(ValueError, match="not in dp_group"):
             _save(face, obj, path, groups[1 - rank % 2])
+
+    def test_a_save_replaces_that_of_another_number_of_ranks(self, face, tmpdir):
+        _require_aio()
+        path, pair = _shared_path(tmpdir, "ckpt"), dist.new_group([0, 1])
+        for i, (group, ranks) in enumerate([(dist.group.WORLD, 4), (pair, 2), (dist.group.WORLD, 4)]):
+            obj = {"a": _bytes(5 * MIB + i, i)}
+            if dist.get_rank() < ranks:
+                _save(face, obj, path, group)
+            assert len(_settled(path)) == 1 + ranks
+            with _reader(face) as reader:
+                _assert_equal(reader.load(path), obj)
+            dist.barrier()
+
+
+@pytest.mark.parametrize("face", ["torch", "safe"])
+class TestDPReaders(_GlooTest):
+    """Files in parts that other ranks wrote than those that load them."""
+    backend = DistributedTest.backend
+    reuse_dist_env = False
+    world_size = 8
+
+    def __call__(self, request):
+        with pytest.MonkeyPatch.context() as patch:
+            if get_accelerator().device_name() == "cpu":
+                patch.setenv("LOCAL_SIZE", "8")
+            DistributedTest.__call__(self, request)
+
+    def test_any_number_of_ranks_loads_what_four_wrote(self, face, tmpdir):
+        _require_aio()
+        rank, obj, path = dist.get_rank(), _states()["many_units"], _shared_path(tmpdir, "ckpt")
+        groups = {n: dist.new_group(list(range(n))) for n in (1, 2, 4, 8)}
+        if rank < 4:
+            _save(face, obj, path, groups[4])
+        dist.barrier()
+        sizes = [size for _, size in LogicalFile(path).files]
+        assert len(sizes) == 4 and max(sizes) < 37 * MIB  # so the largest tensor is in several parts
+        for n, group in groups.items():
+            for how in ("copied", "shared", "exchanged"):
+                if rank < n:
+                    with _exchanged() if how == "exchanged" and n > 1 else contextlib.nullcontext():
+                        with _reader(face, group, dp_host_shared=how == "shared", dp_chunk_bytes=MIB) as reader:
+                            got = reader.load(path)
+                            read = reader._reader.stat["bytes"]
+                    _assert_equal({k: got[k] for k in obj}, obj)
+                    assert read <= sum(sizes) / n + 2 * MIB, (n, how)
+                dist.barrier()
 
 
 @pytest.mark.parametrize("as_array", [torch.Tensor.numpy, lambda t: t], ids=["host", "device"])
@@ -870,37 +1146,62 @@ def test_a_rank_that_dies_in_a_load_leaves_no_memory(shared, tmpdir):
         assert codes[dying] == -9 and codes[1 - dying] == 3
 
 
-def test_a_rank_that_dies_leaves_no_file(tmpdir):
-    """With gloo the others raise at once; what they wrote is not under the name of the checkpoint."""
+@pytest.mark.parametrize("dying", [0, 1])
+@pytest.mark.parametrize("when", ["writing", "naming", "manifest"])
+def test_a_rank_that_dies_in_a_save_leaves_a_whole_checkpoint(when, dying, tmpdir):
+    """With gloo the others raise at once. The name of the checkpoint is then that of the previous save, whose parts are
+    still there, or of the new one. In "manifest", the second rank dies while the first writes the manifest, which then
+    names the parts of both: the first must not take its part away, although it cannot tell the other that it is done."""
     _require_aio()
     script = tmpdir.join("die.py")
     script.write(
         textwrap.dedent("""
-        import os, sys, torch, torch.distributed as dist
+        import os, sys, threading, time, torch, torch.distributed as dist
         from deepspeed.io import FastFileWriter, FastTorchWriter
-        rank = int(sys.argv[1])
-        dist.init_process_group("gloo", init_method="file://" + sys.argv[2], rank=rank, world_size=2)
-        if rank == int(sys.argv[4]):
+        from deepspeed.io.parts import PartsSave
+        rank, store, path, dying, when = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+        dist.init_process_group("gloo", init_method="file://" + store, rank=rank, world_size=2)
+        writer = FastTorchWriter(par=1, window_bytes=1 << 20, dp_group=dist.group.WORLD)
+        writer.save({"a": torch.zeros(1 << 20)}, path)
+        publish, commit = PartsSave.publish, PartsSave.commit
+
+        def publish_and_die_soon(self):
+            publish(self)
+            threading.Timer(1, os._exit, [7]).start()
+
+        def commit_slowly(self, *args):
+            time.sleep(3)
+            commit(self, *args)
+
+        if when == "writing" and rank == dying:
             FastFileWriter._write_windows = lambda *a: os._exit(7)
+        if when == "naming" and rank == dying:
+            PartsSave.publish = lambda self: os._exit(7)
+        if when == "manifest":
+            PartsSave.commit = (lambda *a: os._exit(7)) if dying == 0 else commit_slowly
+            if rank == dying == 1:
+                PartsSave.publish = publish_and_die_soon
         try:
-            FastTorchWriter(par=1, window_bytes=1 << 20, dp_group=dist.group.WORLD).save(
-                {"a": torch.ones(1 << 20)}, sys.argv[3])
+            writer.save({"a": torch.ones(1 << 20)}, path)
         except RuntimeError as e:
             print("raised", type(e).__name__, flush=True)
             os._exit(3)
         os._exit(0)
         """))
     env = dict(os.environ, PYTHONPATH=str(pathlib.Path(deepspeed.__file__).parents[1]))
-    for dying in (0, 1):
-        path, store = str(tmpdir.join("ckpt")), str(tmpdir.join(f"store{dying}"))
-        ranks = [
-            subprocess.Popen([sys.executable, str(script),
-                              str(rank), store, path, str(dying)], env=env) for rank in range(2)
-        ]
-        try:
-            codes = [p.wait(timeout=240) for p in ranks]
-        finally:
-            for p in ranks:
-                p.kill()
-        assert codes[dying] == 7 and codes[1 - dying] == 3
-        assert not os.path.exists(path) and not os.path.exists(path + fast_file_writer.DP_TMP_SUFFIX)
+    path = str(tmpdir.join("ckpt"))
+    ranks = [
+        subprocess.Popen(
+            [sys.executable, str(script),
+             str(rank), str(tmpdir.join("store")), path,
+             str(dying), when], env=env) for rank in range(2)
+    ]
+    try:
+        codes = [p.wait(timeout=240) for p in ranks]
+    finally:
+        for p in ranks:
+            p.kill()
+    assert codes[dying] == 7 and codes[1 - dying] == 3
+    new = when == "manifest" and dying == 1
+    with _reader("torch") as reader:
+        assert torch.equal(reader.load(path)["a"], torch.full((1 << 20, ), float(new)))

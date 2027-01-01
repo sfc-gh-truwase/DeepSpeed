@@ -4,6 +4,7 @@
 # DeepSpeed Team
 """A drop-in for ``torch.load`` that reads the tensor bytes with DeepNVMe."""
 
+import contextlib
 import os
 import sys
 
@@ -11,7 +12,9 @@ import torch
 from deepspeed.utils.torch import required_torch_version
 
 from .dp_group import step
+from .dp_host import memory_file
 from .fast_file_reader import FastFileReader, FileMap
+from .zip_plan import central_directory
 
 
 def _load_device(map_location):
@@ -25,9 +28,8 @@ def _load_device(map_location):
                     f"not {type(map_location).__name__}")
 
 
-def _check_loadable(path):
-    """Raises if ``FastTorchReader.load`` cannot read the checkpoint ``path`` (a missing file raises as in ``open``), and
-    returns ``path`` as a ``str``.
+def _file_name(path):
+    """``path`` as a ``str``. Raises if ``FastTorchReader.load`` can load nothing in this process.
 
     A ``PathLike`` whose ``__fspath__`` returns ``bytes`` is decoded: ``zipfile`` and ``torch.load`` take bare ``bytes``
     for a file object, not a file name."""
@@ -39,8 +41,48 @@ def _check_loadable(path):
     if torch.sparse.check_sparse_tensor_invariants.is_enabled():
         raise NotImplementedError("FastTorchReader.load cannot check sparse tensor invariants: torch checks them "
                                   "before the tensor bytes are read")
+    return path
+
+
+class _Slices:
+    """``read(offset, nbytes)`` as the slices that ``central_directory`` takes."""
+
+    def __init__(self, read):
+        self.read = read
+
+    def __getitem__(self, key):
+        return self.read(key.start, key.stop - key.start)
+
+
+@contextlib.contextmanager
+def _torch_can_open(file):
+    """The name of a file that ``torch.load(mmap=True)`` can open and map for ``file`` (a ``LogicalFile``).
+
+    That is the file itself, if it is one. For a file in parts it is a file in memory of the same size and with the same
+    bytes, but for those of the tensors, which are a hole that takes no memory: torch does not read them."""
+    if file.manifest is None:
+        yield file.path
+        return
+    fd = memory_file(f"deepspeed-parts-{file.manifest.save_id}")
+    try:
+        os.ftruncate(fd, file.size)
+        with file.opened() as read:
+            if read(0, min(4, file.size)) == b"PK\x03\x04":  # else it stays empty, which is no zip file either
+                start = 0
+                records = [(data, size) for name, _, data, size, _ in central_directory(_Slices(read), file.size)
+                           if "/data/" in name]
+                for data, size in sorted(records) + [(file.size, 0)]:
+                    os.pwrite(fd, read(start, data - start), start)
+                    start = data + size
+        yield f"/proc/self/fd/{fd}"
+    finally:
+        os.close(fd)
+
+
+def _check_zip(name, path):
+    """Raises if ``FastTorchReader.load`` cannot read the checkpoint ``path``, which torch can open as ``name``."""
     # torch's zip reader, as in torch.load: zipfile rejects a checkpoint saved without CRCs
-    with open(path, "rb") as f:
+    with open(name, "rb") as f:
         if not torch.serialization._is_zipfile(f):
             raise ValueError(f"{path} is not in the zipfile format (the legacy torch.save format is not supported)")
         zf = torch._C.PyTorchFileReader(f)
@@ -51,7 +93,6 @@ def _check_loadable(path):
             order = "big" if default == torch.serialization.LoadEndianness.BIG else "little"
     if order is not None and order != sys.byteorder:  # torch byteswaps the mapped bytes, not the file
         raise NotImplementedError(f"{path} has {order}-endian tensors, but this machine is {sys.byteorder}-endian")
-    return path
 
 
 class FastTorchReader:
@@ -112,7 +153,9 @@ class FastTorchReader:
 
         Args:
             path: The name of the checkpoint, a file on Linux (a ``str`` or ``os.PathLike``) in the zipfile format that
-                ``torch.save`` writes, on a file system that supports O_DIRECT.
+                ``torch.save`` writes, on a file system that supports O_DIRECT. Or what ``FastTorchWriter`` leaves with
+                a ``dp_group``, a file in parts, which ``torch.load`` cannot read; any number of ranks can load it, also
+                one without a ``dp_group``.
             map_location: ``None`` (each storage returns to the device it was saved from), a device string, or a
                 ``torch.device`` (every storage goes there). Callables, dicts and the like, which ``torch.load``
                 accepts, raise ``TypeError``.
@@ -127,8 +170,8 @@ class FastTorchReader:
 
         Raises:
             TypeError: ``map_location`` or ``path`` is of a type that ``load`` does not support.
-            RuntimeError: torch is older than 2.9, or a storage is not a mapping of the file, or a DeepNVMe read
-                failed.
+            RuntimeError: torch is older than 2.9, or a storage is not a mapping of the file, or a part of the file does
+                not have the size that it was written with, or a DeepNVMe read failed.
             ValueError: ``path`` is a legacy-format (not zipfile) checkpoint.
             NotImplementedError: the checkpoint's byte order is not this machine's, or sparse tensor invariant
                 checking is on (``torch.sparse.check_sparse_tensor_invariants``): torch would check sparse tensors
@@ -136,7 +179,7 @@ class FastTorchReader:
             OSError: the file system of ``path`` does not support O_DIRECT.
 
             All of these except a failed read are raised before anything is read, and there is no fallback to
-            ``torch.load``. ``load`` also raises what ``torch.load`` raises, for a missing file, an unsafe global with
+            ``torch.load``. ``load`` also raises what ``torch.load`` raises, for a missing file (or part), an unsafe global with
             ``weights_only=True``, and tensors that torch cannot rebuild with a ``map_location`` hook (wrapper
             subclasses, numpy-backed device tensors), and ``MemoryError`` or ``torch.OutOfMemoryError`` for an
             allocation that fails. After a failed read, ``load`` has waited for the reads and copies already queued.
@@ -156,11 +199,16 @@ class FastTorchReader:
     def _build(self, path, map_location, pickle_module, weights_only, pickle_load_args):
         """The object, and the batch that reads the bytes of its storages."""
         device = _load_device(map_location)
-        path = _check_loadable(path)
+        path = _file_name(path)
         kwargs = dict(pickle_load_args, weights_only=weights_only)
         if pickle_module is not None:
             kwargs["pickle_module"] = pickle_module
         batch = self._reader.batch(path)
+        with _torch_can_open(batch.file) as name:
+            _check_zip(name, path)
+            return self._unpickle(name, batch, device, kwargs), batch
+
+    def _unpickle(self, name, batch, device, kwargs):
         fmap = []
 
         def place(storage, location):
@@ -169,13 +217,13 @@ class FastTorchReader:
             if not nbytes or target.type == "meta":
                 return torch.UntypedStorage(nbytes, device=target)
             if not fmap:
-                fmap.append(FileMap(path))
+                fmap.append(FileMap(name))
             offset = fmap[0].offset(storage.data_ptr(), nbytes)
             if offset is None:
-                raise RuntimeError(f"a storage of {path} is not a mapping of the file")
+                raise RuntimeError(f"a storage of {batch.path} is not a mapping of the file")
             return batch.add(offset, nbytes, target)
 
-        return torch.load(path, map_location=place, mmap=True, **kwargs), batch
+        return torch.load(name, map_location=place, mmap=True, **kwargs)
 
     def close(self):
         """Frees the page-locked buffers of a reader that this object made (a later ``load`` allocates them again); a

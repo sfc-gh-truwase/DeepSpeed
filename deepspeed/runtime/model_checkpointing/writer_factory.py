@@ -61,7 +61,7 @@ class CheckpointWriterFactory(object):
         return self._writer
 
     def create_dp_writer(self, dp_group, verify):
-        """A writer for files that all ranks of ``dp_group`` save together, with the handle and the buffer of this
+        """A writer for files that all ranks of ``dp_group`` save together, in parts, with the handle and the buffer of this
         factory. Unlike that of ``create_writer`` it is not released: it closes each file itself."""
         config = FastFileWriterConfig(dnvme_handle=self._dnvme_handle,
                                       pinned_tensor=self._io_buffer,

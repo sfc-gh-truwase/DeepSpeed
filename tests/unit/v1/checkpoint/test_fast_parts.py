@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # DeepSpeed Team
-"""``"data_parallel": "single_file"`` of the FAST checkpoint writer: the ranks that hold the same state save and load its file
-together. Without an accelerator, on the CPU with gloo."""
+"""``"data_parallel": "parts"`` of the FAST checkpoint writer: the ranks that hold the same state save its file in parts, and
+load it together. Without an accelerator, on the CPU with gloo."""
 import contextlib
 import os
 import pathlib
@@ -17,8 +17,9 @@ import torch
 import deepspeed
 from deepspeed import comm as dist
 from deepspeed.accelerator import get_accelerator
-from deepspeed.io import FastFileReader, FastFileWriter
+from deepspeed.io import FastFileReader, FastFileWriter, merge_parts
 from deepspeed.io.dp_group import DPGroupError
+from deepspeed.io.parts import Manifest
 from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer
 from deepspeed.ops.op_builder import AsyncIOBuilder
 from deepspeed.runtime.checkpoint_engine import create_checkpoint_engine
@@ -37,7 +38,7 @@ TAG = "step"
 MODEL_STATES = "mp_rank_00_model_states.pt"
 
 
-def _config(stage=0, data_parallel="single_file", checkpoint=None, **writer):
+def _config(stage=0, data_parallel="parts", checkpoint=None, **writer):
     config = {
         "train_batch_size": 8 * dist.get_world_size(),
         "optimizer": {
@@ -124,6 +125,28 @@ def _assert_same_state(engine, other):
     assert all(torch.equal(a, b) for a, b in zip(got, want))
 
 
+def _whole(path):
+    """The name of one ordinary file with what the checkpoint file ``path`` holds, in parts or not."""
+    if Manifest.read(path) is None:
+        return path
+    out = path.with_name(f"{path.name}.merged{dist.get_rank()}")
+    merge_parts(path, out)
+    return out
+
+
+def _whole_files(directory):
+    """The bytes of the checkpoint files in ``directory`` by name, each as one file."""
+    return {path.name: _whole(path).read_bytes() for path in directory.glob("*.pt")}
+
+
+def _raw_files(directory, pattern):
+    """The files themselves, when no rank is changing them: every rank must call it."""
+    dist.barrier()
+    files = {path.name: path.read_bytes() for path in directory.glob(pattern)}
+    dist.barrier()
+    return files
+
+
 def _files_of_one_writer(engine, save_dir):
     """Saves ``engine`` again with a writer per rank, each of which writes its files on its own, and returns the bytes of
     the files by name, those of replicated state from the first writer."""
@@ -153,7 +176,7 @@ def _fail(*args, **kwargs):
     raise OSError("injected")
 
 
-class _SingleFileTest(DistributedTest):
+class _PartsTest(DistributedTest):
     requires_cuda_env = False
     world_size = [2, 4]
 
@@ -170,7 +193,7 @@ class _SingleFileTest(DistributedTest):
             super().run(**kwargs)
 
 
-class TestEngine(_SingleFileTest):
+class TestEngine(_PartsTest):
     """Through ``save_checkpoint`` and ``load_checkpoint``."""
 
     @pytest.mark.parametrize("stage", [0, 2])
@@ -178,24 +201,36 @@ class TestEngine(_SingleFileTest):
         save_dir = _shared_dir(tmpdir) / f"{dist.get_world_size()}"
         engine = _engine(_config(stage), steps=2)
         engine.save_checkpoint(str(save_dir), tag=TAG)
-        files = {path.name: path.read_bytes() for path in (save_dir / TAG).glob("*.pt*")}
-        assert len(files) == 1 + (dist.get_world_size() if stage else 0)
+        ranks = dist.get_world_size()
+        files = _whole_files(save_dir / TAG)
+        assert len(files) == 1 + (ranks if stage else 0)
+        assert len(list((save_dir / TAG).glob("*.part-*"))) == ranks  # of the model states: the others have one writer
 
         fresh = _engine(_config(stage))
         assert fresh.load_checkpoint(str(save_dir), tag=TAG)[0] is not None
         _assert_same_state(fresh, engine)
-        saved = torch.load(save_dir / TAG / MODEL_STATES, map_location=engine.device, weights_only=False)["module"]
+        saved = torch.load(_whole(save_dir / TAG / MODEL_STATES), map_location=engine.device,
+                           weights_only=False)["module"]
         for name, t in engine.module.state_dict().items():
             assert torch.equal(saved[name], t), name
 
         assert files == _files_of_one_writer(engine, save_dir.with_name(save_dir.name + ".one"))
+
+    def test_an_engine_without_the_option_loads_the_parts(self, tmpdir):
+        save_dir = _shared_dir(tmpdir) / f"{dist.get_world_size()}"
+        engine = _engine(_config(2), steps=1)
+        engine.save_checkpoint(str(save_dir), tag=TAG)
+        fresh = _engine(_config(2, "replica"))
+        assert fresh.load_checkpoint(str(save_dir), tag=TAG)[0] is not None
+        _assert_same_state(fresh, engine)
 
     def test_an_error_on_one_rank_raises_on_all(self, tmpdir):
         # The last rank, which writes all of a file that is too small to share
         save_dir, last = _shared_dir(tmpdir) / f"{dist.get_world_size()}", dist.get_world_size() - 1
         engine, other = _engine(_config(2), steps=1), _engine(_config(2))
         engine.save_checkpoint(str(save_dir), tag=TAG)
-        old = (save_dir / TAG / MODEL_STATES).read_bytes()
+        old = _raw_files(save_dir / TAG, "mp_rank*")
+        assert len(old) == 1 + dist.get_world_size()
         for target, name, call in [(FastFileWriter, "_write_windows",
                                     lambda: other.save_checkpoint(str(save_dir), tag=TAG)),
                                    (FastFileReader, "__init__", lambda: other.load_checkpoint(str(save_dir), tag=TAG)),
@@ -204,8 +239,7 @@ class TestEngine(_SingleFileTest):
                 if dist.get_rank() == last:
                     patch.setattr(target, name, _fail)
                 _raises_everywhere(call, OSError, last)
-            assert sorted(p.name for p in (save_dir / TAG).glob("mp_rank*")) == [MODEL_STATES]
-            assert (save_dir / TAG / MODEL_STATES).read_bytes() == old
+            assert _raw_files(save_dir / TAG, "mp_rank*") == old
         other.load_checkpoint(str(save_dir), tag=TAG)  # the group still works
         _assert_same_state(other, engine)
 
@@ -225,7 +259,7 @@ class TestEngine(_SingleFileTest):
             assert os.path.exists(save_dir / TAG / MODEL_STATES) == (not verify)
 
 
-class TestMoE(_SingleFileTest):
+class TestMoE(_PartsTest):
     world_size = 4
 
     def test_expert_files(self, tmpdir):
@@ -233,16 +267,16 @@ class TestMoE(_SingleFileTest):
         save_dir = _shared_dir(tmpdir) / "moe"
         engine = _engine(_config(), moe=True, steps=2)
         engine.save_checkpoint(str(save_dir), tag=TAG)
-        files = {path.name: path.read_bytes() for path in (save_dir / TAG).glob("*.pt*")}
+        files = _whole_files(save_dir / TAG)
         assert len([name for name in files if "expert" in name]) == 4  # of two layers
         assert len([name for name in files if "optim" in name]) == 2
 
         fresh = _engine(_config(), moe=True)
         loads, load = [], FastFileReader._fill_dp
 
-        def recording_load(self, path, *args):
-            loads.append(os.path.basename(path))
-            return load(self, path, *args)
+        def recording_load(self, file, *args):
+            loads.append(os.path.basename(file.path))
+            return load(self, file, *args)
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(FastFileReader, "_fill_dp", recording_load)
@@ -255,7 +289,7 @@ class TestMoE(_SingleFileTest):
         assert files == _files_of_one_writer(engine, save_dir.with_name("moe.one"))
 
 
-class TestPipeline(_SingleFileTest):
+class TestPipeline(_PartsTest):
     world_size = 4
 
     def test_a_partitioned_optimizer_in_the_model_states(self, tmpdir):
@@ -277,7 +311,7 @@ class TestPipeline(_SingleFileTest):
             assert torch.equal(t, want[name]), name
 
 
-class TestNodes(_SingleFileTest):
+class TestNodes(_PartsTest):
     """The checkpoint engine on its own, with the ranks on two nodes: a node is what has a host name."""
     world_size = 4
 
@@ -299,7 +333,8 @@ class TestNodes(_SingleFileTest):
             if rank == 0:
                 engine.save(state, str(root / "one"))
             dist.barrier()
-            assert pathlib.Path(path).read_bytes() == (root / "one").read_bytes()
+            assert len(Manifest.read(path).parts) == (2 if node_local else 4)
+            assert _whole(pathlib.Path(path)).read_bytes() == (root / "one").read_bytes()
             got = replicated.load(path, map_location="cpu")
             assert got["step"] == 7 and torch.equal(got["module"]["w"], state["module"]["w"])
             # An error raises on the other node too
@@ -334,5 +369,5 @@ class TestNodes(_SingleFileTest):
     def test_what_it_cannot_be_combined_with(self, name, checkpoint, writer, aio):
         config = DeepSpeedConfig(_config(checkpoint=checkpoint, **writer))
         config.aio_config.update(aio)  # the configuration rejects GDS itself without CUDA
-        with pytest.raises(ValueError, match=f'"single_file".* does not support "{name}"'):
+        with pytest.raises(ValueError, match=f'"parts".* does not support "{name}"'):
             create_checkpoint_engine(config, groups, zero_stage=0, has_moe_layers=False, optimize_dp_state=True)

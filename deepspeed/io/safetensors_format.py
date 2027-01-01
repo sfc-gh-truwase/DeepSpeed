@@ -16,7 +16,6 @@ import bisect
 import collections
 import hashlib
 import json
-import os
 import re
 import struct
 import sys
@@ -26,6 +25,7 @@ import torch
 
 from deepspeed.accelerator import get_accelerator
 
+from .parts import LogicalFile
 from .zip_plan import PIECE_BYTES, _copy
 
 MAX_HEADER_BYTES = 100_000_000  # safetensors does not read a larger header
@@ -281,17 +281,18 @@ class _Object(dict):
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
 
-def read_header(path):
+def read_header(path, file=None):
     """``(file offset of the tensor data, [(name, info)] in the order of their data, metadata or None)`` of the
     safetensors file ``path``, where ``info`` is the header's ``{"dtype", "shape", "data_offsets"}``. Raises
     ``ValueError`` for what safetensors rejects: a short or oversized header, a header that is not a JSON object of
     tensor entries (and string metadata), a field given twice in a tensor entry or a second ``__metadata__``, a lone
     surrogate in a name or in the metadata, an unknown dtype, and offsets that do not cover the data exactly, or that
     do not match the dtype and shape. Like safetensors 0.7, it accepts a tensor name given twice (the last entry
-    counts)."""
-    size = os.path.getsize(path)
-    with open(path, "rb") as f:
-        prefix = f.read(8)
+    counts). ``file`` is the ``LogicalFile`` of ``path``, if the caller has it."""
+    file = file or LogicalFile(path)
+    size = file.size
+    with file.opened() as read:
+        prefix = read(0, min(8, size))
         if len(prefix) < 8:
             raise ValueError(f"{path}: the file is too short for a safetensors header")
         n, = struct.unpack("<Q", prefix)
@@ -299,7 +300,7 @@ def read_header(path):
             raise ValueError(f"{path}: a header of {n} bytes is larger than safetensors reads ({MAX_HEADER_BYTES})")
         if 8 + n > size:
             raise ValueError(f"{path}: a header of {n} bytes is longer than the file")
-        text = f.read(n)
+        text = read(8, n)
     try:
         header = json.loads(text.decode("utf-8"), object_pairs_hook=_Object)
     except ValueError as e:  # UnicodeDecodeError and json.JSONDecodeError
