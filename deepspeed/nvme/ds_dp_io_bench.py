@@ -13,6 +13,9 @@ readers:
   ``dp-shared`` read the parts that the ranks saved, and ``all`` the file of one writer; ``all-parts`` and ``dp-one`` read
   the other of the two. With ``--readers``, the first ranks alone also load the parts (``dp``, with fewer ``ranks``).
 
+With ``--vanilla``, the first rank also saves and loads a file alone with ``torch.save`` and ``torch.load``, or ``save_file``
+and ``load_file`` of ``safetensors`` (``vanilla``). To compare one rank with one rank, run it with ``--nproc_per_node=1``.
+
 On a node with 8 GPUs, from the root of the repository, with a directory on the local NVMe drives (a RAID-0 of them,
 to use more than one):
 
@@ -31,7 +34,10 @@ the time, for loads too, where ``all`` reads N times that from the drives (fewer
 ``--phases`` also prints where the time of ``dp`` and ``dp-shared`` loads to the host goes, each phase on its slowest rank
 (so they add up to more than the time of the load): ``allocate`` the shared memory, ``read`` this rank's part, ``wait`` for
 the other ranks' reads, ``copy`` or ``map`` the bytes, ``free`` the shared memory. ``touch`` is not in the time of the load:
-it is what the first access to every page of the loaded state takes after it, which should be no page faults."""
+it is what the first access to every page of the loaded state takes after it, which should be no page faults.
+
+``vanilla`` always prints what its time leaves out: the ``fsync`` after a save, which these functions do not do, and the
+``touch`` after a load to the host, which is where ``safetensors`` reads the file: its ``load_file`` only maps it."""
 
 import argparse
 import functools
@@ -52,6 +58,21 @@ WRITERS = {"torch": FastTorchWriter, "safe": FastSafeWriter}
 READERS = {"torch": FastTorchReader, "safe": FastSafeReader}
 
 
+class Vanilla:
+    """The functions of ``torch`` or ``safetensors``, called as the fast writers and readers are."""
+
+    def __init__(self, face):
+        if face == "torch":
+            self.save = torch.save
+            self.load = functools.partial(torch.load, weights_only=False)
+        else:
+            from safetensors.torch import load_file, save_file  # nothing else here needs the package
+            self.save, self.load = save_file, load_file
+
+    def close(self):
+        pass
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dir", required=True, help="where to write, on the drives to measure")
@@ -68,6 +89,7 @@ def parse_args():
     parser.add_argument("--phases", action="store_true", help="print the phases of dp loads to the host")
     parser.add_argument("--verify", action="store_true", help="compare the files, and what is loaded with the state")
     parser.add_argument("--verify_values", action="store_true", help="also time saves with dp_verify")
+    parser.add_argument("--vanilla", action="store_true", help="also time torch and safetensors without DeepNVMe")
     parser.add_argument("--json", help="also write the results to this file")
     args = parser.parse_args()
     args.dest = args.dest or list(dict.fromkeys([args.device, "cpu"]))
@@ -111,6 +133,14 @@ def drop_cache(path):
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
             os.close(fd)
+
+
+def fsync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def remove(path):
@@ -196,21 +226,27 @@ def main():
         paths = {how: os.path.join(args.dir, f"dp_io_bench.{how}.{face}") for how in ("one", "dp")}
         if args.verify_values:
             paths["dp-verify"] = paths["dp"]
+        if args.vanilla:
+            paths["vanilla"] = os.path.join(args.dir, f"dp_io_bench.vanilla.{face}")
         try:
             for how, path in paths.items():
-                writes = how != "one" or rank == 0
-                writer = WRITERS[face](dp_group=None if how == "one" else group,
-                                       dp_verify=how == "dp-verify",
-                                       **handle)
+                vanilla = how == "vanilla"
+                writes = how not in ("one", "vanilla") or rank == 0
+                writer = Vanilla(face) if vanilla else WRITERS[face](
+                    dp_group=None if how == "one" else group, dp_verify=how == "dp-verify", **handle)
                 save = functools.partial(writer.save, state, path) if writes else lambda: None
-                seconds = []
+                seconds, phases = [], []
                 for _ in range(args.runs + 1):
                     if rank == 0:
                         remove(path)  # not timed: freeing the blocks of the old files takes long
                     seconds.append(timed(save, device)[0])
+                    if vanilla:
+                        sync = functools.partial(fsync, path) if writes else lambda: None
+                        phases.append({"fsync": timed(sync, device)[0]})
                 writer.close()
                 nbytes = LogicalFile(path).size
-                report("save", face, how, None, seconds, nbytes)
+                report("save", face, how, None, seconds, nbytes,
+                       slowest(phases) if phases else None, 1 if vanilla else ranks)
             if args.verify:
                 check(rank != 0 or same_files(paths["one"], paths["dp"]), f"{face}: the files differ", device)
             for dest in args.dest:
@@ -219,13 +255,16 @@ def main():
                 if dest == "cpu":
                     loads.append(("dp-shared", "dp", group, ranks))
                 loads += [("dp", "dp", few, n) for n, few in fewer.items()]
+                if args.vanilla:
+                    loads.append(("vanilla", "vanilla", None, 1))
                 for how, source, readers, n in loads:
                     path, reads = paths[source], rank < n
-                    reader = READERS[face](dp_group=readers if reads else None,
-                                           dp_chunk_bytes=args.chunk_mib << 20,
-                                           dp_host_shared=how == "dp-shared",
-                                           dp_copy_threads=args.copy_threads,
-                                           **handle)
+                    vanilla = how == "vanilla"
+                    reader = Vanilla(face) if vanilla else READERS[face](dp_group=readers if reads else None,
+                                                                         dp_chunk_bytes=args.chunk_mib << 20,
+                                                                         dp_host_shared=how == "dp-shared",
+                                                                         dp_copy_threads=args.copy_threads,
+                                                                         **handle)
                     target = str(device) if dest == "cuda" else "cpu"
                     load = functools.partial(reader.load, path, target) if reads else lambda: None
                     seconds, phases = [], []
@@ -239,6 +278,10 @@ def main():
                             start = time.perf_counter()
                             touch(loaded)
                             phases.append({**reader._reader.dp_phases, "touch": time.perf_counter() - start})
+                        if vanilla and dest == "cpu":
+                            # not a partial of loaded: it would keep the file mapped, and so cached, into the next run
+                            first_access = (lambda: touch(loaded)) if reads else lambda: None
+                            phases.append({"touch": timed(first_access, device)[0]})
                     if args.verify:
                         ok = not reads or loaded.keys() == state.keys() and all(
                             torch.equal(bytes_of(t.to(device)), bytes_of(state[name])) for name, t in loaded.items())
@@ -252,7 +295,7 @@ def main():
     if rank == 0:
         for op, base in (("save", "one"), ("load", "all")):
             for r in results:
-                if r["op"] == op and r["how"] != base:
+                if r["op"] == op and r["how"] not in (base, "vanilla"):
                     other = next(
                         b for b in results
                         if b["op"] == op and b["how"] == base and (b["format"], b["dest"]) == (r["format"], r["dest"]))
