@@ -126,9 +126,10 @@ class FastFileWriter(BaseFileWriter):
     - A ``save`` cuts the file, whose size it knows, in one contiguous share per rank. A stream is cut in stripes of up to
       32 MiB assigned round-robin.
     - In ``close``, every rank syncs its part and gives it its name, which no other save uses. Once all have, the first
-      rank renames the manifest to ``file_path``, and removes the parts of the save that it replaces. ``close`` returns
-      after that on every rank. So ``file_path`` is always a complete save, the old one or the new, even if the job is
-      killed (which can leave parts that nothing names).
+      rank renames the manifest to ``file_path``, and removes the parts of all other saves of ``file_path``: the one that
+      it replaces, and those of jobs that were killed. ``close`` returns after that on every rank. So ``file_path`` is
+      always a complete save, the old one or the new, even if the job is killed. Two saves to the same ``file_path`` must
+      not run at once.
     - An error on one rank raises on every rank (``DPGroupError`` on the others), from the same call for a ``save``. A
       ``write`` is not collective: after an error in one, the rank must still call ``close``, as the others will, and
       it raises on all of them. Afterwards the new parts are gone, and ``file_path`` and its parts are as they were.
@@ -385,7 +386,6 @@ class FastFileWriter(BaseFileWriter):
                 step.value = path, save_id = os.path.realpath(self._file_path), secrets.token_hex(8)
                 if dp.rank == 0:
                     self._open_part(path, save_id)
-                    self._dp_files.find_old_parts()
             paths, save_ids = zip(*step.values)
             require_same(paths, "file_path")
             with dp.step(f"creating the parts of {self._file_path}") as step:

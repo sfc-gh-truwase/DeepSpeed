@@ -9,6 +9,7 @@ import contextlib
 import gc
 import os
 import pathlib
+import re
 import resource
 import socket
 import subprocess
@@ -333,6 +334,58 @@ class TestDPSave(_GlooTest):
                 patch.setattr(os, "replace", _fail)
             _raises_everywhere(lambda: _save(face, _states()["unaligned"], path, dist.group.WORLD), OSError, 0)
         assert _settled(path) != old
+
+    def _leftovers_and_others(self, face, tmpdir):
+        """Saves over a checkpoint next to what killed saves of it have left, and files that are not of its saves. Returns
+        which of the two are still there afterwards."""
+        path, first = _check_save(face, {"old": _bytes(3 * MIB, 1)}, tmpdir), dist.get_rank() == 0
+        part, tmp, save_id = ".part-00001-of-00008.", ".tmp", "0123456789abcdef"
+        obj = _states()["unaligned"]
+        leftovers = [part + save_id, part + save_id + tmp, f".part-123456-of-123457.{save_id}", f".{save_id}{tmp}"]
+        others = [
+            "2" + part + save_id, "2" + part + save_id + tmp, f"2.{save_id}{tmp}", ".pt" + part + save_id,
+            f".pt.{save_id}{tmp}", part + save_id + ".bak", part + "notes", tmp, "-0.1"
+        ]
+        names = {
+            kind: ["ckpt" + name for name in of_kind]
+            for kind, of_kind in (("left", leftovers), ("other", others))
+        }
+        names["other"] += ["a_ckpt" + part + save_id, "a_ckpt." + save_id + tmp]
+        if first:
+            for name in names["left"] + names["other"]:
+                pathlib.Path(path).with_name(name).write_bytes(b"x")
+        before = _settled(path)
+        with pytest.MonkeyPatch.context() as patch:
+            if first:
+                patch.setattr(os, "replace", _fail)
+            _raises_everywhere(lambda: _save(face, obj, path, dist.group.WORLD), OSError, 0)
+        assert _settled(path) == before  # a save that fails removes nothing but its own files
+        listdir = os.listdir
+        with pytest.MonkeyPatch.context() as patch:
+            if first:  # a file that is gone by the time it is removed is not worth a warning
+                patch.setattr(os, "listdir", lambda *a: [*listdir(*a), "ckpt" + part + "f" * 16])
+                patch.setattr(parts.logger, "warning", lambda message, *a: "could not remove" in message and _fail())
+            _save(face, obj, path, dist.group.WORLD)
+        with _reader(face) as reader:
+            got = reader.load(path)
+        _assert_equal({k: got[k] for k in obj}, obj)
+        dist.barrier()
+        there = set(listdir(os.path.dirname(path)))
+        dist.barrier()
+        return there & set(names["left"]), there & set(names["other"]), set(names["left"]), set(names["other"])
+
+    def test_a_save_removes_what_killed_saves_left_and_nothing_else(self, face, tmpdir):
+        """The negative controls are a save that removes nothing, and one that goes by the start of the names."""
+        _require_aio()
+        left, others, _, all_others = self._leftovers_and_others(face, tmpdir)
+        assert not left and others == all_others
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(parts, "_files_of_saves", lambda name: re.compile("(?!)"))
+            left, others, all_left, _ = self._leftovers_and_others(face, tmpdir)
+            assert left == all_left and others == all_others
+            patch.setattr(parts, "_files_of_saves", lambda name: re.compile(re.escape(name) + r".*(\.part-.*|\.tmp)"))
+            left, others, _, _ = self._leftovers_and_others(face, tmpdir)
+            assert not left and others < all_others
 
     def test_ranks_that_do_not_share_the_directory_raise(self, face, tmpdir):
         _require_aio()
@@ -1151,7 +1204,8 @@ def test_a_rank_that_dies_in_a_load_leaves_no_memory(shared, tmpdir):
 def test_a_rank_that_dies_in_a_save_leaves_a_whole_checkpoint(when, dying, tmpdir):
     """With gloo the others raise at once. The name of the checkpoint is then that of the previous save, whose parts are
     still there, or of the new one. In "manifest", the second rank dies while the first writes the manifest, which then
-    names the parts of both: the first must not take its part away, although it cannot tell the other that it is done."""
+    names the parts of both: the first must not take its part away, although it cannot tell the other that it is done.
+    The next job that saves the checkpoint removes what this one left."""
     _require_aio()
     script = tmpdir.join("die.py")
     script.write(
@@ -1190,18 +1244,24 @@ def test_a_rank_that_dies_in_a_save_leaves_a_whole_checkpoint(when, dying, tmpdi
         """))
     env = dict(os.environ, PYTHONPATH=str(pathlib.Path(deepspeed.__file__).parents[1]))
     path = str(tmpdir.join("ckpt"))
-    ranks = [
-        subprocess.Popen(
-            [sys.executable, str(script),
-             str(rank), str(tmpdir.join("store")), path,
-             str(dying), when], env=env) for rank in range(2)
-    ]
-    try:
-        codes = [p.wait(timeout=240) for p in ranks]
-    finally:
-        for p in ranks:
-            p.kill()
+
+    def job(dying, when):
+        args = [str(tmpdir.join(f"store_{when}")), path, str(dying), when]
+        ranks = [subprocess.Popen([sys.executable, str(script), str(rank), *args], env=env) for rank in range(2)]
+        try:
+            return [p.wait(timeout=240) for p in ranks]
+        finally:
+            for p in ranks:
+                p.kill()
+
+    def unnamed():
+        return set(_files(path)) - {"ckpt", *(part.name for part in Manifest.read(path).parts)}
+
+    codes = job(dying, when)
     assert codes[dying] == 7 and codes[1 - dying] == 3
     new = when == "manifest" and dying == 1
     with _reader("torch") as reader:
         assert torch.equal(reader.load(path)["a"], torch.full((1 << 20, ), float(new)))
+    assert unnamed()
+    assert job(-1, "never") == [0, 0]
+    assert not unnamed()

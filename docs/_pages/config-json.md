@@ -2028,14 +2028,14 @@ With ZeRO stages 0 to 2, the `FAST` writer names every file `<file>-<writer>.<nu
 
 With the `FAST` writer every file is an ordinary `torch.save` checkpoint: for the default zip format it is byte-identical to `torch.save(obj, file)` and loads with `torch.load`. The speedup, which comes from computing checksums on a thread pool and overlapping them with DeepNVMe writes, needs stock PyTorch with `torch.serialization.skip_data` and the `async_io` op, and a pinned host buffer. The legacy format (`"checkpoint_serialization": false`), a GDS device buffer, and any object or PyTorch version that fails DeepSpeed's check of the zip layout, are written through a plain stream without the speedup.
 
-With `"data_parallel": "parts"` the ranks that hold the same state save and load its file together, each writing or reading an equal share of it. Every rank writes a file of its own, `<file>.part-<rank>-of-<number of ranks>.<id of the save>`. The file with the usual name, which `load_checkpoint` looks for, is a small text file (the manifest) that lists the parts. It is written last, so after a save that failed or was interrupted it still names the parts of the save before, which are only deleted once it has been replaced. Keep the parts in the directory of their manifest. These files are:
+With `"data_parallel": "parts"` the ranks that hold the same state save and load its file together, each writing or reading an equal share of it. Every rank writes a file of its own, `<file>.part-<rank>-of-<number of ranks>.<id of the save>`. The file with the usual name, which `load_checkpoint` looks for, is a small text file (the manifest) that lists the parts. It is written last, so after a save that failed or was interrupted it still names the parts of the save before, which are only deleted once it has been replaced. At that point a save also deletes the parts that earlier saves of the same file left behind when their job was killed, so two saves to the same checkpoint must never run at once. Keep the parts in the directory of their manifest. Parts have to be merged before `zero_to_fp32.py` or `ds_to_universal.py` can read the checkpoint (see below). These files are:
 
 - the model states with ZeRO stages 0 to 2 (which include the optimizer states with stage 0), shared by the ranks with the same model-parallel rank;
 - the expert states, and with ZeRO stage 0 the optimizer states, of models with DeepSpeed MoE layers, shared by the ranks of an expert-data-parallel group.
 
 Other files (the ZeRO state of a rank, everything with ZeRO stage 3, the layers of a pipeline module and, with `bf16` and ZeRO stage 0, its model states, the model states of a model with MoE layers, the experts of AutoEP layers) are written by one rank each and read as without the option, except that the ranks with the same model-parallel rank read the model states of a model with MoE layers together. The ranks that save a file together must have the same state, including `client_state`, buffers that DeepSpeed does not synchronize (such as the running statistics of batch normalization), and data samplers: `save_checkpoint` raises an error if they differ, but differences in the values of tensors go unnoticed with `"data_parallel_verify": false`, and the checkpoint then mixes the values of the ranks. They must also share the file system. With `use_node_local_storage` the ranks of each node write and read a manifest and parts of their own. Loading needs PyTorch 2.9 or later and checkpoints in the zip format. `parts` cannot be combined with `decoupled`, a `type` other than `FAST`, `"checkpoint_serialization": false`, or `use_gds`; `io_multiplier` and `show_statistics` do not apply to the files in parts.
 
-A file in parts can be loaded by any number of ranks, and with any `data_parallel` of the `FAST` writer. Nothing else can read it: `torch.load` raises an error for the manifest, and so do `load_checkpoint` without a `FAST` writer, `zero_to_fp32.py` and `ds_to_universal.py`. Make it one ordinary `torch.save` file first, in place or under another name:
+A file in parts can be loaded by any number of ranks, and with any `data_parallel` of the `FAST` writer. Nothing else can read it: `torch.load` raises an error for the manifest, and so do `load_checkpoint` without a `FAST` writer, `zero_to_fp32.py` and `ds_to_universal.py`. Before using any of these, make every file in parts of the checkpoint one ordinary `torch.save` file. For `zero_to_fp32.py` and `ds_to_universal.py`, which look for the usual names, do it in place:
 
 ```python
 from deepspeed.io import merge_parts
@@ -2043,7 +2043,7 @@ from deepspeed.io import merge_parts
 merge_parts("step100/mp_rank_00_model_states.pt", "step100/mp_rank_00_model_states.pt")
 ```
 
-Merging leaves the parts where they are. They can be deleted afterwards, as can those that a job left behind when it was killed while saving: the parts that the manifest does not name.
+Merging leaves the parts where they are. After merging in place they can be deleted.
 
 ### AutoSP options
 

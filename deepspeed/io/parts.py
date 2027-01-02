@@ -20,14 +20,20 @@ writers of the checkpoint engine, which are complete files that can be loaded on
 name, a save never touches a part of another one, and a manifest cannot be read with the parts of another one.
 
 A save becomes visible in one step, when the manifest is renamed to ``<path>``, after every part is complete and synced.
-Until then ``<path>`` and the parts it names are those of the previous save, which are removed afterwards. A job that is
-killed can leave parts that no manifest names: nothing reads them, and nothing removes them."""
+Until then ``<path>`` and the parts it names are those of the previous save. Afterwards the first rank removes every other
+file of a save of ``<path>``: the parts of the previous one, and what saves that were killed have left, which nothing reads.
+This assumes that no two saves to the same ``<path>`` run at once: one would remove the parts of the other.
+
+Only the fast readers of ``deepspeed.io``, and the checkpoint engine with a ``FAST`` writer, read a file in parts. For anything
+else, such as ``torch.load``, ``safetensors``, ``zero_to_fp32.py`` and ``ds_to_universal.py``, make it one ordinary file with
+``merge_parts`` first."""
 
 import bisect
 import contextlib
 import errno
 import json
 import os
+import re
 from dataclasses import asdict, dataclass
 
 import numpy as np
@@ -180,6 +186,14 @@ class LogicalFile:
                 os.close(fd)
 
 
+def _files_of_saves(name):
+    """A pattern for the whole names of the files, besides the manifest, that saves of the checkpoint ``name`` make: parts,
+    and parts and manifests that are not complete. It matches no file of a checkpoint with another name."""
+    save_id, tmp = "[0-9a-f]{16}", re.escape(TMP_SUFFIX)
+    return re.compile(
+        rf"{re.escape(name)}({re.escape(_PART_INFIX)}\d{{5,}}-of-\d{{5,}}\.{save_id}({tmp})?|\.{save_id}{tmp})")
+
+
 class PartsSave:
     """The files of one save of ``path`` by ``size`` ranks, of which this is ``rank``. Nothing here is collective:
     ``FastFileWriter`` calls each method once every rank has done what comes before it."""
@@ -189,16 +203,6 @@ class PartsSave:
         self.names = [f"{path}{_PART_INFIX}{r:05d}-of-{size:05d}.{save_id}" for r in range(size)]
         self.part, self.tmp = self.names[rank], self.names[rank] + TMP_SUFFIX
         self.manifest_tmp = f"{path}.{save_id}{TMP_SUFFIX}"
-        self.old = []
-
-    def find_old_parts(self):
-        """Notes the parts to remove after this save. Only those named after ``path``: a copy of a manifest under another
-        name must not take the parts of the original with it."""
-        if os.path.exists(self.path):
-            manifest = Manifest.read(self.path)
-            prefix = os.path.basename(self.path) + _PART_INFIX
-            names = [part.name for part in manifest.parts] if manifest else []
-            self.old = [os.path.join(os.path.dirname(self.path), name) for name in names if name.startswith(prefix)]
 
     def publish(self):
         """Gives the part, which is complete and synced, its name."""
@@ -215,12 +219,19 @@ class PartsSave:
         os.replace(self.manifest_tmp, self.path)
 
     def remove_old_parts(self):
-        sync_directory(os.path.dirname(self.path))  # first, or a crash could bring the old manifest back without them
-        for name in self.old:
-            try:
-                os.unlink(name)
-            except OSError as e:  # the save is complete all the same
-                logger.warning(f"could not remove {name}, a part of the previous save of {self.path}: {e}")
+        """Removes the files of all other saves of ``path``: the previous one, and those that were killed. Only after
+        ``commit``: until then the previous save is the checkpoint."""
+        directory, name = os.path.split(self.path)
+        sync_directory(directory)  # first, or a crash could bring the old manifest back without its parts
+        pattern, ours = _files_of_saves(name), {os.path.basename(part) for part in self.names}
+        for file in os.listdir(directory):
+            if file not in ours and pattern.fullmatch(file):
+                try:
+                    os.unlink(os.path.join(directory, file))
+                except FileNotFoundError:
+                    pass
+                except OSError as e:  # the save is complete all the same
+                    logger.warning(f"could not remove {file}, of an earlier save of {self.path}: {e}")
 
     def discard(self, keep_part=False):
         """Removes what this rank has written."""

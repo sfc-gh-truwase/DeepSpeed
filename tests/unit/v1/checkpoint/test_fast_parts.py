@@ -329,7 +329,9 @@ class TestNodes(_PartsTest):
                                               has_moe_layers=False,
                                               optimize_dp_state=True)
             replicated = engine.replicated(dist.get_world_group())
+            pathlib.Path(f"{path}.part-00000-of-00004.{'0' * 16}.tmp").touch()  # of a save that was killed
             replicated.save(state, path)
+            assert len(_raw_files(root, os.path.basename(path) + ".*")) == (2 if node_local else 4)
             if rank == 0:
                 engine.save(state, str(root / "one"))
             dist.barrier()
